@@ -89,7 +89,7 @@ class ArabicExcelReportGenerator:
     def generate(self, custom_date_str: str = None) -> str:
         """
         Generate the Excel workbook matching the exact Procurement_Order_Optimized template format.
-        Saves both Procurement_Order_Optimized_YYYY-MM-DD.xlsx and أفضل_اسعار_YYYY-MM-DD.xlsx.
+        Saves a single Arabic workbook: أفضل_اسعار_YYYY-MM-DD.xlsx.
         """
         today_date = datetime.date.today()
         today_str = custom_date_str or today_date.strftime("%Y-%m-%d")
@@ -102,7 +102,7 @@ class ArabicExcelReportGenerator:
         except Exception:
             arabic_date_text = today_str
 
-        filename = f"Procurement_Order_Optimized_{today_str}.xlsx"
+        filename = f"أفضل_اسعار_{today_str}.xlsx"
         filepath = os.path.join(self.output_dir, filename)
 
         wb = openpyxl.Workbook()
@@ -407,7 +407,7 @@ class ArabicExcelReportGenerator:
             # Row 5+: Data Rows
             current_po_row = 4
             if po_df is not None and not po_df.empty:
-                for r_idx, (_, r_data) in enumerate(po_df.iterrows(), 5):
+                for r_idx, r_data in enumerate(po_df.to_dict("records"), 5):
                     is_even = (r_idx % 2 == 0)
 
                     # Col 1: Serial No
@@ -586,7 +586,7 @@ class ArabicExcelReportGenerator:
             if sec_df is not None and not sec_df.empty:
                 start_sec_data = sec_header_row + 1
                 current_sec_row = sec_header_row
-                for r_idx, (_, r_data) in enumerate(sec_df.iterrows(), start_sec_data):
+                for r_idx, r_data in enumerate(sec_df.to_dict("records"), start_sec_data):
                     is_even = (r_idx % 2 == 0)
 
                     # Determine Winner status for Column 8
@@ -896,12 +896,12 @@ class ArabicExcelReportGenerator:
 
         self._autofit_columns(ws_rec)
 
-        # Save primary benchmark name: Procurement_Order_Optimized_YYYY-MM-DD.xlsx
+        # Save single Arabic workbook: أفضل_اسعار_YYYY-MM-DD.xlsx
         try:
             wb.save(filepath)
         except (PermissionError, OSError):
             ts = datetime.datetime.now().strftime("%H%M%S")
-            filename = f"Procurement_Order_Optimized_{today_str}_{ts}.xlsx"
+            filename = f"أفضل_اسعار_{today_str}_{ts}.xlsx"
             filepath = os.path.join(self.output_dir, filename)
             try:
                 wb.save(filepath)
@@ -915,14 +915,6 @@ class ArabicExcelReportGenerator:
                 filepath = os.path.join(fallback_dir, filename)
                 wb.save(filepath)
 
-        # Also save Arabic name: أفضل_اسعار_YYYY-MM-DD.xlsx
-        arabic_filename = f"أفضل_اسعار_{today_str}.xlsx"
-        arabic_filepath = os.path.join(self.output_dir, arabic_filename)
-        try:
-            wb.save(arabic_filepath)
-        except (PermissionError, OSError):
-            pass
-            
         return filepath
 
     def _get_warehouse_above_average_discounts(self, warehouse_name: str) -> pd.DataFrame:
@@ -946,7 +938,7 @@ class ArabicExcelReportGenerator:
                 if warehouse_name == k or w_clean == k_clean or (w_short and w_short == k_short):
                     if isinstance(df_cand, pd.DataFrame) and not df_cand.empty:
                         res_rows = []
-                        for _, r in df_cand.iterrows():
+                        for r in df_cand.to_dict("records"):
                             bp = _parse_currency_value(r.get('سعر الجمهور للوحدة') or r.get('سعر الجمهور') or r.get('base_price') or 0.0) or 0.0
                             wd = _parse_discount_value(r.get('خصم هذا المخزن %') or r.get('خصم هذا المخزن') or r.get('نسبة الخصم %') or 0.0) or 0.0
                             rd = _parse_discount_value(r.get('الخصم المرجح %') or r.get('خصم مرجح') or r.get('ref_discount') or 0.0) or 0.0
@@ -996,7 +988,7 @@ class ArabicExcelReportGenerator:
                     if warehouse_name == k or w_clean == k_clean or (w_short and w_short == k_short):
                         if isinstance(df_cand, pd.DataFrame) and not df_cand.empty:
                             res_rows = []
-                            for _, r in df_cand.iterrows():
+                            for r in df_cand.to_dict("records"):
                                 bp = _parse_currency_value(r.get('سعر الجمهور للوحدة') or r.get('سعر الجمهور') or r.get('base_price') or 0.0) or 0.0
                                 wd = _parse_discount_value(r.get('خصم هذا المخزن %') or r.get('خصم هذا المخزن') or r.get('نسبة الخصم %') or 0.0) or 0.0
                                 rd = _parse_discount_value(r.get('الخصم المرجح %') or r.get('خصم مرجح') or r.get('ref_discount') or 0.0) or 0.0

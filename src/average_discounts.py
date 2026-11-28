@@ -7,9 +7,13 @@ and default dataset path resolution for Egyptian pharmacy inventory files ('أر
 import os
 import sys
 import re
+import threading
 import logging
 from typing import Optional, List, Dict, Any, Tuple
 import pandas as pd
+
+_AVG_DISCOUNTS_CACHE_LOCK = threading.Lock()
+_AVG_DISCOUNTS_CACHE: Dict[str, Tuple[Tuple[int, int], pd.DataFrame]] = {}
 
 try:
     from .order_parser import is_old_price_item
@@ -191,54 +195,73 @@ def _find_excel_headers(file_path: str) -> Tuple[Optional[str], Optional[int], O
 
 
 def _load_excel_discounts(file_path: str) -> pd.DataFrame:
-    """Parses an Excel file (.xlsx, .xls) into a normalized DataFrame."""
-    sname, header_row, n_col, d_col = _find_excel_headers(file_path)
-    if sname is None or header_row is None:
-        raise ValueError(f"Could not locate medication name and weighted discount columns in {file_path}")
+    """Parses an Excel file (.xlsx, .xls) into a normalized DataFrame in a single openpyxl pass."""
+    name_keywords = ['إسم الصنف', 'اسم الصنف', 'الصنف', 'صنف', 'item_name', 'item name', 'اسم_الصنف', 'إسم_الصنف']
+    disc_keywords = ['خصم مرجح', 'الخصم المرجح', 'مرجح', 'avg_discount', 'avg discount', 'weighted_discount', 'weighted discount', 'خصم_مرجح', 'الخصم_المرجح']
 
-    # Use openpyxl read_only stream for fast extraction
+    # Single-pass openpyxl read_only stream (header discovery + row extraction without reopening ZIP)
     records = []
     try:
         import openpyxl
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         try:
-            ws = wb[sname]
-            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
-                if r_idx <= header_row:
-                    continue
-                if n_col >= len(row) or d_col >= len(row):
-                    continue
-                raw_name = row[n_col]
-                raw_disc = row[d_col]
-                if raw_name is None:
-                    continue
-                raw_name_str = str(raw_name).strip()
-                if not raw_name_str or raw_name_str.lower() in ['none', 'nan']:
-                    continue
-                if is_old_price_item(raw_name_str):
-                    continue
-                norm_rate = _normalize_discount_rate(raw_disc)
-                if norm_rate is None:
-                    continue
-                clean_name = clean_medication_display_name(raw_name_str)
-                if not clean_name:
-                    continue
-                records.append({
-                    'raw_name': raw_name_str,
-                    'clean_name': clean_name,
-                    'avg_discount_rate': norm_rate
-                })
+            found_sheet = False
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                row_iter = enumerate(ws.iter_rows(values_only=True))
+                n_col = d_col = None
+                for r_idx, row in row_iter:
+                    if r_idx >= 30:
+                        break
+                    row_strs = [str(c).strip() if c is not None else "" for c in row]
+                    cand_n = next((i for i, s in enumerate(row_strs) if any(k in s for k in name_keywords)), None)
+                    cand_d = next((i for i, s in enumerate(row_strs) if any(k in s for k in disc_keywords)), None)
+                    if cand_n is not None and cand_d is not None and cand_n != cand_d:
+                        n_col, d_col = cand_n, cand_d
+                        found_sheet = True
+                        break
+                if found_sheet:
+                    for _, row in row_iter:
+                        if n_col >= len(row) or d_col >= len(row):
+                            continue
+                        raw_name = row[n_col]
+                        raw_disc = row[d_col]
+                        if raw_name is None:
+                            continue
+                        raw_name_str = str(raw_name).strip()
+                        if not raw_name_str or raw_name_str.lower() in ['none', 'nan']:
+                            continue
+                        if is_old_price_item(raw_name_str):
+                            continue
+                        norm_rate = _normalize_discount_rate(raw_disc)
+                        if norm_rate is None:
+                            continue
+                        clean_name = clean_medication_display_name(raw_name_str)
+                        if not clean_name:
+                            continue
+                        records.append({
+                            'raw_name': raw_name_str,
+                            'clean_name': clean_name,
+                            'avg_discount_rate': norm_rate
+                        })
+                    return pd.DataFrame(records)
+            raise ValueError(f"Could not locate medication name and weighted discount columns in {file_path}")
         finally:
             wb.close()
+    except ValueError:
+        raise
     except Exception as exc:
         logger.debug(f"openpyxl stream read failed, falling back to pd.read_excel: {exc}")
+        sname, header_row, n_col, d_col = _find_excel_headers(file_path)
+        if sname is None or header_row is None:
+            raise ValueError(f"Could not locate medication name and weighted discount columns in {file_path}")
         df_raw = pd.read_excel(file_path, sheet_name=sname, skiprows=header_row + 1, header=None)
         records = []
-        for _, row in df_raw.iterrows():
+        for row in df_raw.itertuples(index=False, name=None):
             if n_col >= len(row) or d_col >= len(row):
                 continue
-            raw_name = row.iloc[n_col]
-            raw_disc = row.iloc[d_col]
+            raw_name = row[n_col]
+            raw_disc = row[d_col]
             if pd.isna(raw_name):
                 continue
             raw_name_str = str(raw_name).strip()
@@ -349,6 +372,20 @@ def load_average_discounts_file(file_path: Optional[str] = None) -> pd.DataFrame
     if not file_path or not os.path.isfile(file_path):
         raise FileNotFoundError(f"Average discounts reference file not found: {file_path}")
 
+    canonical_path = os.path.normcase(os.path.realpath(os.path.abspath(file_path)))
+    stat_key = None
+    try:
+        st = os.stat(canonical_path)
+        stat_key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stat_key = None
+
+    if stat_key is not None:
+        with _AVG_DISCOUNTS_CACHE_LOCK:
+            cached = _AVG_DISCOUNTS_CACHE.get(canonical_path)
+            if cached is not None and cached[0] == stat_key:
+                return cached[1].copy(deep=False)
+
     ext = os.path.splitext(file_path)[1].lower()
     if ext in ['.xlsx', '.xls']:
         df = _load_excel_discounts(file_path)
@@ -384,5 +421,9 @@ def load_average_discounts_file(file_path: Optional[str] = None) -> pd.DataFrame
             raise ValueError("Reference dataset contains invalid (non-numeric) discount rates")
         if (rates < 0.0).any() or (rates > 1.0).any():
             raise ValueError("Reference dataset contains discount rates outside [0.0, 1.0]")
+
+    if stat_key is not None:
+        with _AVG_DISCOUNTS_CACHE_LOCK:
+            _AVG_DISCOUNTS_CACHE[canonical_path] = (stat_key, df.copy(deep=False))
 
     return df

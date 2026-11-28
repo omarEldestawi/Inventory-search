@@ -11,8 +11,15 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import logging
 from typing import Optional, Dict, Any, List, Tuple
+
+_SHARED_CACHE_LOCK = threading.Lock()
+_SHARED_DB_MEM_CACHE: Dict[
+    str,
+    Tuple[Tuple[int, int], Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]
+] = {}
 
 try:
     from .normalizer import (
@@ -120,6 +127,7 @@ class MedicationDB:
         self._raw_cache: Dict[str, Dict[str, Any]] = {}
         self._norm_cache: Dict[str, Dict[str, Any]] = {}
         self._standards_cache: Dict[int, Dict[str, Any]] = {}
+        self._miss_cache: set = set()
 
         self._init_db()
         self._load_cache()
@@ -198,6 +206,9 @@ class MedicationDB:
         self._raw_cache.clear()
         self._norm_cache.clear()
         self._standards_cache.clear()
+        self._miss_cache.clear()
+        with _SHARED_CACHE_LOCK:
+            _SHARED_DB_MEM_CACHE.pop(self.db_path, None)
         if not getattr(self, "_is_read_only", False):
             try:
                 conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -261,22 +272,65 @@ class MedicationDB:
         self._raw_cache.clear()
         self._norm_cache.clear()
         self._standards_cache.clear()
+        self._miss_cache.clear()
+
+        stat_key = None
+        try:
+            st = os.stat(self.db_path)
+            stat_key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stat_key = None
+
+        if stat_key is not None:
+            with _SHARED_CACHE_LOCK:
+                cached = _SHARED_DB_MEM_CACHE.get(self.db_path)
+                if cached is not None and cached[0] == stat_key:
+                    _, stds, raws, norms = cached
+                    self._standards_cache = dict(stds)
+                    self._raw_cache = dict(raws)
+                    self._norm_cache = dict(norms)
+                    return
 
         try:
-            with self._connection() as conn:
-                standards = conn.execute("SELECT * FROM standard_medications").fetchall()
-                for s in standards:
-                    s_dict = dict(s)
-                    self._standards_cache[s_dict["id"]] = s_dict
+            with self._connection(read_only=True) as conn:
+                conn.row_factory = None
+                cur = conn.execute(
+                    "SELECT id, canonical_name, canonical_brand, form_category, strength, pack_size, active_substance, created_at "
+                    "FROM standard_medications"
+                )
+                for row in cur.fetchall():
+                    s_dict = {
+                        "id": row[0],
+                        "canonical_name": row[1],
+                        "canonical_brand": row[2],
+                        "form_category": row[3],
+                        "strength": row[4],
+                        "pack_size": row[5],
+                        "active_substance": row[6],
+                        "created_at": row[7],
+                    }
+                    self._standards_cache[row[0]] = s_dict
 
                 aliases = conn.execute(
                     "SELECT standard_id, raw_text, normalized_text FROM medication_aliases"
                 ).fetchall()
-                for a in aliases:
-                    std_info = self._standards_cache.get(a["standard_id"])
-                    if std_info:
-                        self._raw_cache[a["raw_text"]] = std_info
-                        self._norm_cache[a["normalized_text"]] = std_info
+                standards_cache = self._standards_cache
+                raw_cache = self._raw_cache
+                norm_cache = self._norm_cache
+                for std_id, raw_txt, norm_txt in aliases:
+                    std_info = standards_cache.get(std_id)
+                    if std_info is not None:
+                        raw_cache[raw_txt] = std_info
+                        norm_cache[norm_txt] = std_info
+
+            if stat_key is not None:
+                with _SHARED_CACHE_LOCK:
+                    _SHARED_DB_MEM_CACHE[self.db_path] = (
+                        stat_key,
+                        dict(self._standards_cache),
+                        dict(self._raw_cache),
+                        dict(self._norm_cache),
+                    )
         except Exception as e:
             logger.warning(f"Error pre-loading MedicationDB cache: {e}")
 
@@ -293,9 +347,11 @@ class MedicationDB:
             return None
 
         raw = str(text).strip()
-        # 1. Exact raw text hit
+        # 1. Exact raw text hit or memoized miss
         if raw in self._raw_cache:
             return self._raw_cache[raw]
+        if raw in self._miss_cache:
+            return None
 
         # 2. Normalized text hit
         norm = clean_arabic_string(raw)
@@ -361,6 +417,8 @@ class MedicationDB:
                 self._raw_cache[raw] = res
                 return res
 
+        if len(self._miss_cache) < 65536:
+            self._miss_cache.add(raw)
         return None
 
     def add_standard_medication(
@@ -507,6 +565,9 @@ class MedicationDB:
 
         self._raw_cache[raw] = std_info
         self._norm_cache[norm] = std_info
+        self._miss_cache.clear()
+        with _SHARED_CACHE_LOCK:
+            _SHARED_DB_MEM_CACHE.pop(self.db_path, None)
         return True
 
     def bulk_register_aliases(self, records: List[Tuple[int, str, str]]) -> int:

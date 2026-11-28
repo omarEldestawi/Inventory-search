@@ -10,8 +10,10 @@ Features two-pass hybrid architecture:
 """
 import os
 import re
+import functools
 import logging
 from typing import Optional, Dict, Any, List, Set, Union, Callable, Tuple
+import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
 from .normalizer import extract_dosage_form, extract_canonical_brand, extract_sorted_brand_tokens
@@ -86,10 +88,11 @@ NOISE_TOKENS = {
     'ابيكو', 'فاركو', 'سيد', 'امون', 'سانوفي', 'سيديكو', 'ماش', 'ايبيكو', 'دلتا', 'مينا'
 }
 
-def _extract_clean_brand_tokens(text: str) -> Set[str]:
+@functools.lru_cache(maxsize=32768)
+def _extract_clean_brand_tokens_cached(text: str) -> frozenset:
     """Extracts distinctive brand tokens (length >= 3) excluding common dosage, unit, and commercial noise."""
     if not text:
-        return set()
+        return frozenset()
     cleaned = clean_arabic_string(text)
     toks = set()
     for w in cleaned.split():
@@ -104,7 +107,12 @@ def _extract_clean_brand_tokens(text: str) -> Set[str]:
                 toks.add(w)
                 if w.startswith('ال') and len(w) > 4:
                     toks.add(w[2:])
-    return toks
+    return frozenset(toks)
+
+
+def _extract_clean_brand_tokens(text: str) -> Set[str]:
+    """Extracts distinctive brand tokens (length >= 3) excluding common dosage, unit, and commercial noise."""
+    return set(_extract_clean_brand_tokens_cached(text))
 
 class MedicineAllocator:
     def __init__(
@@ -165,8 +173,18 @@ class MedicineAllocator:
             self.inventory['canonical_brand'] = self.inventory['item_name'].apply(extract_canonical_brand)
             self.inventory['sorted_brand'] = self.inventory['item_name'].apply(extract_sorted_brand_tokens)
             self.valid_inv = self.inventory[self.inventory['stock_status'] == True].copy().reset_index(drop=True)
-            self.valid_inv_names = self.valid_inv['item_name'].to_dict()
-            self.valid_inv_discounts = self.valid_inv['discount_rate'].to_dict()
+            self._inv_names = self.valid_inv['item_name'].tolist()
+            self._inv_warehouses = self.valid_inv['warehouse_name'].tolist()
+            self._inv_discounts = [
+                np.float64(x) if (x is not None and not pd.isna(x)) else np.float64(0.0)
+                for x in self.valid_inv['discount_rate'].tolist()
+            ]
+            self._inv_base_prices = [
+                float(x) if (x is not None and not pd.isna(x)) else 0.0
+                for x in (self.valid_inv['base_price'].tolist() if 'base_price' in self.valid_inv.columns else [0.0] * len(self.valid_inv))
+            ]
+            self.valid_inv_names = dict(enumerate(self._inv_names))
+            self.valid_inv_discounts = dict(enumerate(self._inv_discounts))
             
             # Fast index mappings - Tier 1
             self.canonical_index = {}
@@ -214,7 +232,7 @@ class MedicineAllocator:
                             self.first_char_index.setdefault(br_no_al[0], []).append(idx)
                 
                 # Tier 2 Tokens
-                for tok in _extract_clean_brand_tokens(name):
+                for tok in _extract_clean_brand_tokens_cached(name):
                     self.token_index.setdefault(tok, []).append(idx)
                     
                 # Tier 3 Form Category
@@ -223,8 +241,14 @@ class MedicineAllocator:
                 
             # Prune frequent tokens (stop-words) to ensure lightning-fast O(1) lookups
             self.token_index = {tok: idxs for tok, idxs in self.token_index.items() if len(idxs) <= 35}
+            self._form_category_sets = {fc: frozenset(idxs) for fc, idxs in self.form_category_index.items()}
+            self._first_char_sets = {ch: frozenset(idxs) for ch, idxs in self.first_char_index.items()}
         else:
             self.valid_inv = pd.DataFrame()
+            self._inv_names = []
+            self._inv_warehouses = []
+            self._inv_discounts = []
+            self._inv_base_prices = []
             self.valid_inv_names = {}
             self.valid_inv_discounts = {}
             self.canonical_index = {}
@@ -236,6 +260,8 @@ class MedicineAllocator:
             self.token_index = {}
             self.form_category_index = {}
             self.first_char_index = {}
+            self._form_category_sets = {}
+            self._first_char_sets = {}
 
         self.avg_discounts_df = avg_discounts_df
         self.ref_discount_map: Dict[str, float] = {}
@@ -396,43 +422,48 @@ class MedicineAllocator:
         # =====================================================================
         # PASS 1: Ultra-Fast Local Deterministic Matching
         # =====================================================================
-        for idx, row in buying_list.iterrows():
-            req_item = str(row['requested_item']).strip()
-            qty = row.get('quantity', 1)
+        req_items_list = buying_list['requested_item'].tolist()
+        qtys_list = buying_list['quantity'].tolist() if 'quantity' in buying_list.columns else [1] * len(req_items_list)
+        inv_wh = self._inv_warehouses
+        inv_nm = self._inv_names
+        inv_bp = self._inv_base_prices
+        inv_disc = self._inv_discounts
+
+        for raw_req, qty in zip(req_items_list, qtys_list):
+            req_item = str(raw_req).strip()
             try:
                 qty_int = int(qty)
             except (ValueError, TypeError):
                 qty_int = 1
             dosage_form = extract_dosage_form(req_item)
 
-            candidates = self._find_safe_candidates(req_item)
+            cand_idxs = self._find_safe_candidate_indices(req_item)
             
-            if candidates.empty:
+            if not cand_idxs:
                 unmatched_items.append((req_item, qty_int, dosage_form))
                 continue
 
             deterministic_matches += 1
-            max_disc = candidates['discount_rate'].max()
-            best_candidates = candidates[candidates['discount_rate'] == max_disc]
+            max_disc = max(inv_disc[i] for i in cand_idxs)
+            best_idxs = [i for i in cand_idxs if inv_disc[i] == max_disc]
 
-            # Tie-breaking by supplier batch consolidation
-            if len(best_candidates) > 1:
-                best_candidates = best_candidates.copy()
-                best_candidates['w_count'] = best_candidates['warehouse_name'].map(warehouse_allocation_counts)
-                winning_row = best_candidates.sort_values(by='w_count', ascending=False).iloc[0]
+            # Tie-breaking by supplier batch consolidation (stable order matching pandas sort_values)
+            if len(best_idxs) > 1:
+                win_idx = max(best_idxs, key=lambda i: warehouse_allocation_counts.get(inv_wh[i], 0))
             else:
-                winning_row = best_candidates.iloc[0]
+                win_idx = best_idxs[0]
 
-            winning_warehouse = winning_row['warehouse_name']
+            winning_warehouse = inv_wh[win_idx]
+            winning_name = inv_nm[win_idx]
             warehouse_allocation_counts[winning_warehouse] += 1
-            base_price = float(winning_row.get('base_price', 0.0) or 0.0)
+            base_price = inv_bp[win_idx]
 
             unit_purchase_price = round(base_price * (1.0 - max_disc), 2)
             total_public = round(base_price * qty_int, 2)
             total_purchase = round(unit_purchase_price * qty_int, 2)
             savings = round(total_public - total_purchase, 2)
 
-            ref_disc = self._lookup_ref_discount(req_item, winning_row['item_name'])
+            ref_disc = self._lookup_ref_discount(req_item, winning_name)
             if ref_disc is not None:
                 diff_disc = round(max_disc - ref_disc, 4)
                 ref_disc_val = ref_disc
@@ -441,12 +472,19 @@ class MedicineAllocator:
                 ref_disc_val = '-'
                 diff_disc_val = '-'
 
-            remarks = 'أعلى نسبة خصم متاحة' if len(candidates['warehouse_name'].unique()) > 1 else 'المورد الوحيد المتاح'
+            w_best_idx: Dict[str, int] = {}
+            for i in cand_idxs:
+                w = inv_wh[i]
+                prev_i = w_best_idx.get(w)
+                if prev_i is None or inv_disc[i] > inv_disc[prev_i]:
+                    w_best_idx[w] = i
+
+            remarks = 'أعلى نسبة خصم متاحة' if len(w_best_idx) > 1 else 'المورد الوحيد المتاح'
 
             master_row = {
                 'م': len(matched_records) + 1,
                 'اسم الصنف المطلوب (في طلب الشراء)': req_item,
-                'اسم الصنف في كشف المخزن الفائز': winning_row['item_name'],
+                'اسم الصنف في كشف المخزن الفائز': winning_name,
                 'الكمية': qty_int,
                 'المخزن الفائز': winning_warehouse,
                 'أعلى خصم %': max_disc,
@@ -462,19 +500,17 @@ class MedicineAllocator:
                 '_remarks': remarks
             }
 
-            w_disc_dict = candidates.groupby('warehouse_name')['discount_rate'].max().to_dict()
             for w in self.warehouses:
-                master_row[f'خصم {w}'] = w_disc_dict.get(w, '-')
+                bi = w_best_idx.get(w)
+                master_row[f'خصم {w}'] = inv_disc[bi] if bi is not None else '-'
 
             matched_records.append(master_row)
 
             # Record per-warehouse available item with competitive status
-            for w in candidates['warehouse_name'].unique():
-                w_match = candidates[candidates['warehouse_name'] == w]
-                w_best = w_match.sort_values(by='discount_rate', ascending=False).iloc[0]
-                w_disc = float(w_best['discount_rate'])
-                w_cat_name = str(w_best['item_name'])
-                w_bp = float(w_best.get('base_price', 0.0) or base_price)
+            for w, bi in w_best_idx.items():
+                w_disc = inv_disc[bi]
+                w_cat_name = str(inv_nm[bi])
+                w_bp = inv_bp[bi] or base_price
                 is_win = (w == winning_warehouse) or (abs(w_disc - max_disc) < 1e-6)
                 if is_win:
                     win_status = w
@@ -611,13 +647,11 @@ class MedicineAllocator:
         out_of_stock_records = []
         recommendations_records = []
 
-        substitute_candidates = []
-        if not self.valid_inv.empty:
-            for _, s_row in self.valid_inv.iterrows():
-                nm = str(s_row.get('item_name', ''))
-                if any(k in nm for k in ['بديل', 'بدائل', 'substitute']):
-                    substitute_candidates.append(s_row)
-        substitute_df = pd.DataFrame(substitute_candidates) if substitute_candidates else pd.DataFrame()
+        substitute_idxs = [
+            i for i, nm in enumerate(inv_nm)
+            if ('بديل' in str(nm) or 'بدائل' in str(nm) or 'substitute' in str(nm))
+        ]
+        substitute_df = self.valid_inv.iloc[substitute_idxs] if substitute_idxs else pd.DataFrame()
 
         for req_item, qty_int, dosage_form in unmatched_items:
             out_of_stock_records.append({
@@ -795,8 +829,8 @@ class MedicineAllocator:
             'kpis': kpis
         }
 
-    def _find_safe_candidates(self, req_item: str, min_discount: Optional[float] = None) -> pd.DataFrame:
-        """Finds all catalog items that pass strict pharmaceutical validation."""
+    def _find_safe_candidate_indices(self, req_item: str, min_discount: Optional[float] = None) -> List[int]:
+        """Finds all valid_inv row indices that pass strict pharmaceutical validation."""
         req_parts = [p.strip() for p in re.split(r'(?<!\d)/(?!\d)', req_item) if p.strip()] if '/' in req_item else [req_item]
         
         matching_indices = set()
@@ -877,7 +911,7 @@ class MedicineAllocator:
             # =========================================================
             # Tier 2: Token-anchored inverted index lookup
             # =========================================================
-            r_tokens = _extract_clean_brand_tokens(r_part)
+            r_tokens = _extract_clean_brand_tokens_cached(r_part)
             t2_cands = set()
             for tok in r_tokens:
                 if tok in self.token_index:
@@ -886,12 +920,10 @@ class MedicineAllocator:
             req_fc = extract_form_category(r_part)
             if req_fc == 'UNKNOWN' and len(req_parts) > 1:
                 req_fc = extract_form_category(req_item)
-            if req_fc != 'UNKNOWN':
-                allowed_forms = {req_fc, 'UNKNOWN'}
-                form_cands = set()
-                for fc in allowed_forms:
-                    form_cands.update(self.form_category_index.get(fc, []))
-                t2_cands &= form_cands
+            if t2_cands and req_fc != 'UNKNOWN':
+                fc_set = self._form_category_sets.get(req_fc, frozenset())
+                unk_set = self._form_category_sets.get('UNKNOWN', frozenset())
+                t2_cands = {i for i in t2_cands if i in fc_set or i in unk_set}
                 
             for idx in t2_cands:
                 cand_name = self.valid_inv_names.get(idx)
@@ -912,14 +944,12 @@ class MedicineAllocator:
                 first_c = b_root_no_al[0] if b_root_no_al else None
                 
                 # Pre-filtered candidate pool: strictly requires matching first letter
-                if first_c and first_c in self.first_char_index:
-                    pool = set(self.first_char_index[first_c])
+                if first_c and first_c in self._first_char_sets:
+                    pool = self._first_char_sets[first_c]
                     if req_fc != 'UNKNOWN':
-                        allowed_forms = {req_fc, 'UNKNOWN'}
-                        form_pool = set()
-                        for fc in allowed_forms:
-                            form_pool.update(self.form_category_index.get(fc, []))
-                        pool &= form_pool
+                        fc_set = self._form_category_sets.get(req_fc, frozenset())
+                        unk_set = self._form_category_sets.get('UNKNOWN', frozenset())
+                        pool = (pool & fc_set) | (pool & unk_set)
                         
                     len_req = len(b_root_no_al)
                     # Evaluate candidates in small pre-filtered pool
@@ -938,10 +968,14 @@ class MedicineAllocator:
                             if cand_name and is_safe_pharmaceutical_match(req_item, cand_name):
                                 matching_indices.add(idx)
                                 
-        if not matching_indices:
+        return list(matching_indices)
+
+    def _find_safe_candidates(self, req_item: str, min_discount: Optional[float] = None) -> pd.DataFrame:
+        """Finds all catalog items that pass strict pharmaceutical validation."""
+        idxs = self._find_safe_candidate_indices(req_item, min_discount=min_discount)
+        if not idxs:
             return self.valid_inv.iloc[0:0]
-            
-        return self.valid_inv.loc[list(matching_indices)]
+        return self.valid_inv.loc[idxs]
 
 
 def evaluate_above_average_discounts(
@@ -1044,47 +1078,59 @@ def evaluate_above_average_discounts(
             continue
 
         # Deterministic Pass 1 local safe candidates (bypassing Gemini Flash)
-        candidates = allocator._find_safe_candidates(clean_name, min_discount=norm_disc)
-        if candidates.empty:
+        cand_idxs = allocator._find_safe_candidate_indices(clean_name, min_discount=norm_disc)
+        if not cand_idxs:
             continue
 
-        max_disc = float(candidates['discount_rate'].max())
+        inv_wh = allocator._inv_warehouses
+        inv_nm = allocator._inv_names
+        inv_bp = allocator._inv_base_prices
+        inv_disc = allocator._inv_discounts
+
+        max_disc = max(inv_disc[i] for i in cand_idxs)
         # Strict inequality check: max_disc must be STRICTLY greater than ref_disc
         if max_disc <= norm_disc:
             continue
 
-        best_candidates = candidates[candidates['discount_rate'] == max_disc]
-        if len(best_candidates) > 1:
-            winning_row = best_candidates.sort_values(by='base_price', ascending=False).iloc[0]
+        best_idxs = [i for i in cand_idxs if inv_disc[i] == max_disc]
+        if len(best_idxs) > 1:
+            win_idx = max(best_idxs, key=lambda i: inv_bp[i])
         else:
-            winning_row = best_candidates.iloc[0]
+            win_idx = best_idxs[0]
 
-        catalog_item_name = str(winning_row.get('item_name', '')).strip()
-        winning_wh = str(winning_row.get('warehouse_name', '')).strip()
+        catalog_item_name = str(inv_nm[win_idx]).strip()
+        winning_wh = str(inv_wh[win_idx]).strip()
 
         # Hard clinical safety verification
         if not is_safe_pharmaceutical_match(clean_name, catalog_item_name):
             continue
 
         diff_disc = round(max_disc - norm_disc, 4)
-        base_price = float(winning_row.get('base_price', 0.0) or 0.0)
+        base_price = inv_bp[win_idx]
         net_price = round(base_price * (1.0 - max_disc), 2)
 
-        w_disc_dict = candidates.groupby('warehouse_name')['discount_rate'].max().to_dict()
+        w_disc_dict: Dict[str, float] = {}
+        w_to_idxs: Dict[str, List[int]] = {}
+        for i in cand_idxs:
+            w = inv_wh[i]
+            d = inv_disc[i]
+            if w not in w_disc_dict or d > w_disc_dict[w]:
+                w_disc_dict[w] = d
+            w_to_idxs.setdefault(w, []).append(i)
 
         # Pass 1: Collect best qualifying candidate per warehouse (discount diff >= 4.0% / 0.04)
         wh_best_cands = {}
         for w in warehouses:
-            w_cands = candidates[candidates['warehouse_name'] == w]
-            if not w_cands.empty:
+            w_idxs = w_to_idxs.get(w)
+            if w_idxs:
                 valid_w_cands = []
-                for _, cand_row in w_cands.iterrows():
-                    c_disc = float(cand_row['discount_rate'])
-                    c_bp = float(cand_row.get('base_price', 0.0) or base_price)
+                for ci in w_idxs:
+                    c_disc = inv_disc[ci]
+                    c_bp = inv_bp[ci] or base_price
                     c_diff_disc = round(c_disc - norm_disc, 4)
                     c_saving = round(c_bp * c_diff_disc, 2)
                     if c_diff_disc >= 0.04 - 1e-6:
-                        valid_w_cands.append((c_diff_disc, c_disc, c_saving, c_bp, cand_row))
+                        valid_w_cands.append((c_diff_disc, c_disc, c_saving, c_bp, ci))
 
                 if valid_w_cands:
                     # Pick candidate maximizing discount diff, tie-breaking by unit saving and base price
@@ -1099,8 +1145,8 @@ def evaluate_above_average_discounts(
                 sec_winners.sort(key=lambda w: (wh_best_cands[w][0], wh_best_cands[w][2]), reverse=True)
             sec_win_wh = sec_winners[0]
 
-            for w, (diff_disc, w_disc, unit_saving, w_bp, w_row) in wh_best_cands.items():
-                w_cat_name = str(w_row.get('item_name', '')).strip()
+            for w, (diff_disc, w_disc, unit_saving, w_bp, ci) in wh_best_cands.items():
+                w_cat_name = str(inv_nm[ci]).strip()
                 is_winner = (w_disc >= sec_max_disc - 1e-6)
                 wh_status = w if is_winner else f"{sec_win_wh} ({sec_max_disc * 100:.1f}%)"
                 per_warehouse_records[w].append({

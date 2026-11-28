@@ -76,7 +76,6 @@ try:
         is_in_installation_dir,
     )
     from src.updater import AutoUpdateManager
-    from src.manual_search_window import ManualSearchWindow
     from src.box_ocr_service import render_pdf_page_with_highlight, render_pdf_row_crop
 except ImportError:
     from controller import (
@@ -113,8 +112,21 @@ except ImportError:
         is_in_installation_dir,
     )
     from updater import AutoUpdateManager
-    from manual_search_window import ManualSearchWindow
     from box_ocr_service import render_pdf_page_with_highlight, render_pdf_row_crop
+
+
+def _get_manual_search_window_cls():
+    try:
+        from src.manual_search_window import ManualSearchWindow as _cls
+    except ImportError:
+        from manual_search_window import ManualSearchWindow as _cls
+    return _cls
+
+
+def __getattr__(name: str):
+    if name == "ManualSearchWindow":
+        return _get_manual_search_window_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _DEFAULT_RENDER_PAGE_FN = render_pdf_page_with_highlight
@@ -2411,7 +2423,7 @@ class PharmaProcurementApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("نظام المشتريات الصيدلانية v2.7.2 / Egyptian Pharma Procurement Optimizer v2.7.2")
+        self.title("نظام المشتريات الصيدلانية v2.7.3 / Egyptian Pharma Procurement Optimizer v2.7.3")
         self.geometry("1200x780")
         self.minsize(980, 660)
 
@@ -2459,7 +2471,7 @@ class PharmaProcurementApp(ctk.CTk):
         self._pending_catalog_review: Optional[str] = None
 
         # Auto-Update Manager (Silent WiFi Background Checking & Downloading)
-        self.app_version = "2.7.2"
+        self.app_version = "2.7.3"
         self.updater = AutoUpdateManager(current_version=self.app_version)
 
         # Update initial validation and state
@@ -2630,7 +2642,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         app_info_label = ctk.CTkLabel(
             self.sidebar_frame,
-            text="v2.7.2 Windows 11 Edition • Engine Ready",
+            text="v2.7.3 Windows 11 Edition • Engine Ready",
             font=get_font(9),
             text_color=("gray50", "gray50"),
             anchor="center"
@@ -2715,7 +2727,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         self.top_update_btn = ctk.CTkButton(
             self.toolbar_frame,
-            text="🔄 التحديثات / Updates (v2.7.2)",
+            text="🔄 التحديثات / Updates (v2.7.3)",
             font=get_font(11, "bold"),
             width=165,
             fg_color=("gray75", "gray25"),
@@ -3016,7 +3028,8 @@ class PharmaProcurementApp(ctk.CTk):
             except Exception:
                 self._manual_search_window = None
 
-        self._manual_search_window = ManualSearchWindow(
+        manual_search_cls = _get_manual_search_window_cls()
+        self._manual_search_window = manual_search_cls(
             parent=self,
             file_model=self.file_model,
             catalog_generation_id=self._catalog_generation_id,
@@ -3700,7 +3713,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         sub_lbl = ctk.CTkLabel(
             header,
-            text="النسخة المثبتة حالياً: v2.7.2 Windows 11 Edition",
+            text="النسخة المثبتة حالياً: v2.7.3 Windows 11 Edition",
             font=get_font(11),
             text_color=("gray40", "gray60"),
             anchor="w"

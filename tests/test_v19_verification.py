@@ -171,11 +171,11 @@ class TestRelease19Verification:
             generator = ArabicExcelReportGenerator(v19_report_payload, output_dir=tmp_dir)
             primary_path = generator.generate(custom_date_str="2026-10-19")
             arabic_path = os.path.join(tmp_dir, "أفضل_اسعار_2026-10-19.xlsx")
+            assert os.path.abspath(primary_path) == os.path.abspath(arabic_path)
 
-            for p in [primary_path, arabic_path]:
-                wb = openpyxl.load_workbook(p)
-                assert "أصناف بخصم أعلى من المرجح" not in wb.sheetnames
-                assert "المقارنة الشاملة وتوزيع الأصناف" in wb.sheetnames
+            wb = openpyxl.load_workbook(primary_path)
+            assert "أصناف بخصم أعلى من المرجح" not in wb.sheetnames
+            assert "المقارنة الشاملة وتوزيع الأصناف" in wb.sheetnames
 
     def test_r2_secondary_table_columns_and_strict_4egp_filtering(self, v19_report_payload):
         """

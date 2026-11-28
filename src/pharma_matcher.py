@@ -11,7 +11,26 @@ from typing import Optional, List, Dict, Set, Tuple, Union, Any
 from rapidfuzz import fuzz
 
 DIGITS_MAP = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+_CLEAN_ARABIC_CHAR_MAP = str.maketrans({
+    '٫': '.',
+    '\u064c': 'ي', '\u064b': 'ي', 'ـ': '',
+    'أ': 'ا', 'إ': 'ا', 'آ': 'ا', 'ٱ': 'ا', 'ة': 'ه', 'ى': 'ي', 'ئ': 'ي', 'ؤ': 'و',
+    'ی': 'ي', 'ي': 'ي',
+    'ﻼ': 'لا', 'ﻸ': 'لا', 'ﻹ': 'لا', 'ﻶ': 'لا', 'ك': 'ك', 'ک': 'ك',
+    'ﻧ': 'ن', 'ﺳ': 'س', 'ﺷ': 'ش', 'ﺻ': 'ص', 'ﺿ': 'ض', 'ﻃ': 'ط',
+    'ھ': 'ه', 'ہ': 'ه',
+})
+_CLEAN_PUNCT_MAP = str.maketrans({c: ' ' for c in '*/-_\"\\,'})
+_RE_EGY_DEC_TRAIL = re.compile(r'\b(\d+)\.(?=\s|[a-zA-Z\u0600-\u06FF]|$)')
+_RE_EGY_DEC_LEAD = re.compile(r'(?<!\d)\.(\d+)')
+_RE_DIACRITICS = re.compile(r'[\u0617-\u061A\u064B-\u0652]')
+_RE_DIGIT_LETTER = re.compile(r'(\d+)([a-zA-Z\u0600-\u06FF])')
+_RE_LETTER_DIGIT = re.compile(r'([a-zA-Z\u0600-\u06FF])(\d+)')
+_RE_SPACE_NUM = re.compile(r'(\d+(?:\.\d+)?)')
+_RE_NON_DEC_DOT = re.compile(r'(?<!\d)\.|\.(?!\d)')
+_RE_MULTI_SPACE = re.compile(r'\s+')
 
+@functools.lru_cache(maxsize=32768)
 def clean_arabic_string(text: str) -> str:
     """Normalize Arabic presentation forms, translate all digits, space numbers, and remove diacritics."""
     if not text:
@@ -20,29 +39,20 @@ def clean_arabic_string(text: str) -> str:
     text = text.translate(DIGITS_MAP)
     text = text.replace('٫', '.')
     # Pre-normalize Egyptian decimal shorthands (e.g. "5." -> "0.5", "25." -> "0.25", ".5" -> "0.5")
-    text = re.sub(r'\b(\d+)\.(?=\s|[a-zA-Z\u0600-\u06FF]|$)', r'0.\1', text)
-    text = re.sub(r'(?<!\d)\.(\d+)', r'0.\1', text)
+    text = _RE_EGY_DEC_TRAIL.sub(r'0.\1', text)
+    text = _RE_EGY_DEC_LEAD.sub(r'0.\1', text)
 
     text = text.replace('\u064c', 'ي').replace('\u064b', 'ي').replace('ـ', '')
-    text = re.sub(r'[\u0617-\u061A\u064B-\u0652]', '', text)
-    
-    char_map = {
-        'أ': 'ا', 'إ': 'ا', 'آ': 'ا', 'ٱ': 'ا', 'ة': 'ه', 'ى': 'ي', 'ئ': 'ي', 'ؤ': 'و',
-        'ی': 'ي', 'ي': 'ي',
-        'ﻼ': 'لا', 'ﻸ': 'لا', 'ﻹ': 'لا', 'ﻶ': 'لا', 'ك': 'ك', 'ک': 'ك',
-        'ﻧ': 'ن', 'ﺳ': 'س', 'ﺷ': 'ش', 'ﺻ': 'ص', 'ﺿ': 'ض', 'ﻃ': 'ط',
-        'ھ': 'ه', 'ہ': 'ه'
-    }
-    for src, dst in char_map.items():
-        text = text.replace(src, dst)
-        
-    text = re.sub(r'(\d+)([a-zA-Z\u0600-\u06FF])', r'\1 \2', text)
-    text = re.sub(r'([a-zA-Z\u0600-\u06FF])(\d+)', r'\1 \2', text)
-    text = re.sub(r'(\d+(?:\.\d+)?)', r' \1 ', text)
+    text = _RE_DIACRITICS.sub('', text)
+    text = text.translate(_CLEAN_ARABIC_CHAR_MAP)
+
+    text = _RE_DIGIT_LETTER.sub(r'\1 \2', text)
+    text = _RE_LETTER_DIGIT.sub(r'\1 \2', text)
+    text = _RE_SPACE_NUM.sub(r' \1 ', text)
     # Do NOT strip decimal points when adjacent to digits
-    text = re.sub(r'(?<!\d)\.|\.(?!\d)', ' ', text)
-    text = text.replace('*', ' ').replace('/', ' ').replace('-', ' ').replace('_', ' ').replace('"', ' ').replace('\\', ' ').replace(',', ' ')
-    return re.sub(r'\s+', ' ', text).strip().lower()
+    text = _RE_NON_DEC_DOT.sub(' ', text)
+    text = text.translate(_CLEAN_PUNCT_MAP)
+    return _RE_MULTI_SPACE.sub(' ', text).strip().lower()
 
 @functools.lru_cache(maxsize=16384)
 def extract_form_category(text: str) -> str:
@@ -114,74 +124,78 @@ def extract_form_category(text: str) -> str:
         
     return 'UNKNOWN'
 
+_PACK_UNITS_PATTERN = r'قرص|اقراص|قراص|لرص|صارقا|صرق|كبسول|كبسولة|كبسوله|كبسولات|كسسول|هلوسبك|امبول|امبولات|لوبما|فيال|فيالات|حقن|حقنه|كيس|اكياس|سايكا|اكلاس|شريط|شرايط|طيرش|باكت|باكو|علبة|علبه|ملل|مل|لتر|جرعة|جرعه|tab|tabs|tablet|tablets|cap|caps|capsule|capsules|amp|amps|ampoule|ampoules|vial|vials|strip|strips|sachet|sachets'
+_DOSAGE_STRENGTH_NUMBERS = frozenset({125, 150, 160, 200, 250, 400, 500, 600, 625, 750, 800, 875, 1000, 1200, 1500, 2000, 5000, 10000, 20000, 50000, 100000, 200000})
+_RE_GLUED_STRIP = re.compile(r'\b(120|180|250|400|500|600|750|800|1000)([1-5])\s*(?:شريط|شرايط)\b')
+_RE_COMPOUND_PACK = re.compile(r'\b\d+\s*(?:باكت|باكو|علبة|علبه|كرتونه|كرتونة|كرتون|باك|بكت)\s*\d+\b')
+_RE_PACK_AFTER = re.compile(rf'(?<![\d.])\b(\d+)\s*(?:{_PACK_UNITS_PATTERN})\b(?!\.)', re.IGNORECASE)
+_RE_PACK_BEFORE = re.compile(rf'\b(?:{_PACK_UNITS_PATTERN})\s*(\d+)\b(?!\.)', re.IGNORECASE)
+_RE_PRICE_AFTER = re.compile(r'\b\d+\s*(?:ج|جنيه|س\.ج|س\.ق)\b')
+_RE_PRICE_BEFORE = re.compile(r'\b(?:ج|جنيه|س\.ج|س\.ق)\s*\d+\b')
+_UNIT_PATTERN = r'مجم|جم|مج|غم|وحدة|ميكرو|رسم|مسر|mg|gm|g|mcg|iu'
+_RE_UNIT_AFTER = re.compile(rf'\b(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b', re.IGNORECASE)
+_RE_UNIT_BEFORE = re.compile(rf'\b({_UNIT_PATTERN})\s*(\d+(?:\.\d+)?)\b', re.IGNORECASE)
+_RE_ANY_NUM = re.compile(r'\b(\d+(?:\.\d+)?)\b')
+
+def _strip_pack_match(m):
+    try:
+        val = int(m.group(1))
+        if val in _DOSAGE_STRENGTH_NUMBERS or (val >= 125 and val not in (300, 350)):
+            return m.group(0)
+    except ValueError:
+        pass
+    return ' '
+
+@functools.lru_cache(maxsize=32768)
+def _extract_drug_strengths_cached(text: str) -> frozenset:
+    t = clean_arabic_string(text)
+    t = _RE_GLUED_STRIP.sub(r'\1 \2 شريط', t)
+    t_no_pack = _RE_COMPOUND_PACK.sub(' ', t)
+    t_no_pack = _RE_PACK_AFTER.sub(_strip_pack_match, t_no_pack)
+    t_no_pack = _RE_PACK_BEFORE.sub(_strip_pack_match, t_no_pack)
+    t_no_pack = _RE_PRICE_AFTER.sub(' ', t_no_pack)
+    t_no_pack = _RE_PRICE_BEFORE.sub(' ', t_no_pack)
+
+    explicit = set()
+    for n, unit in _RE_UNIT_AFTER.findall(t_no_pack):
+        val = float(n)
+        val_str = str(int(val)) if val.is_integer() else str(val)
+        explicit.add(val_str)
+        u_low = unit.lower()
+        if u_low in ('gm', 'g', 'جم', 'غم'):
+            mg_val = val * 1000.0
+            explicit.add(str(int(mg_val)) if mg_val.is_integer() else str(mg_val))
+        elif u_low in ('mg', 'مجم', 'مج', 'رسم', 'مسر'):
+            g_val = val / 1000.0
+            if g_val.is_integer():
+                explicit.add(str(int(g_val)))
+    for unit, n in _RE_UNIT_BEFORE.findall(t_no_pack):
+        val = float(n)
+        val_str = str(int(val)) if val.is_integer() else str(val)
+        explicit.add(val_str)
+        u_low = unit.lower()
+        if u_low in ('gm', 'g', 'جم', 'غم'):
+            mg_val = val * 1000.0
+            explicit.add(str(int(mg_val)) if mg_val.is_integer() else str(mg_val))
+        elif u_low in ('mg', 'مجم', 'مج', 'رسم', 'مسر'):
+            g_val = val / 1000.0
+            if g_val.is_integer():
+                explicit.add(str(int(g_val)))
+
+    if explicit:
+        return frozenset(explicit)
+
+    remaining = set()
+    for n in _RE_ANY_NUM.findall(t_no_pack):
+        val = float(n)
+        remaining.add(str(int(val)) if val.is_integer() else str(val))
+    return frozenset(remaining)
+
 def extract_drug_strengths_smart(text: str) -> set:
     """
     Extracts true active ingredient strengths while ignoring packaging counts (e.g. 30 قرص, 5 امبول, 100 مل).
     """
-    t = clean_arabic_string(text)
-    # Decouple glued dosage strength and strip count before packaging words (e.g. 1203 شريط -> 120 3 شريط)
-    t = re.sub(r'\b(120|180|250|400|500|600|750|800|1000)([1-5])\s*(?:شريط|شرايط)\b', r'\1 \2 شريط', t)
-    # Strip compound packaging specs like "5 باكت 64" or "10 باكو 100"
-    t_no_pack = re.sub(r'\b\d+\s*(?:باكت|باكو|علبة|علبه|كرتونه|كرتونة|كرتون|باك|بكت)\s*\d+\b', ' ', t)
-    
-    # 1. Strip pack counts attached to packaging words (integers only, never decimals like 0.5)
-    # Clinical dosage strengths (e.g. 125, 250, 500, 1000) are protected from pack count stripping!
-    # Sweetener pack counts (e.g. 300, 350) are pack counts and should be stripped.
-    pack_units = r'قرص|اقراص|قراص|لرص|صارقا|صرق|كبسول|كبسولة|كبسوله|كبسولات|كسسول|هلوسبك|امبول|امبولات|لوبما|فيال|فيالات|حقن|حقنه|كيس|اكياس|سايكا|اكلاس|شريط|شرايط|طيرش|باكت|باكو|علبة|علبه|ملل|مل|لتر|جرعة|جرعه|tab|tabs|tablet|tablets|cap|caps|capsule|capsules|amp|amps|ampoule|ampoules|vial|vials|strip|strips|sachet|sachets'
-    
-    DOSAGE_STRENGTH_NUMBERS = {125, 150, 160, 200, 250, 400, 500, 600, 625, 750, 800, 875, 1000, 1200, 1500, 2000, 5000, 10000, 20000, 50000, 100000, 200000}
-
-    def _strip_pack(m):
-        try:
-            val = int(m.group(1))
-            if val in DOSAGE_STRENGTH_NUMBERS or (val >= 125 and val not in (300, 350)):
-                return m.group(0)
-        except ValueError:
-            pass
-        return ' '
-
-    t_no_pack = re.sub(rf'(?<![\d.])\b(\d+)\s*(?:{pack_units})\b(?!\.)', _strip_pack, t_no_pack, flags=re.IGNORECASE)
-    t_no_pack = re.sub(rf'\b(?:{pack_units})\s*(\d+)\b(?!\.)', _strip_pack, t_no_pack, flags=re.IGNORECASE)
-    
-    # Strip price artifacts (e.g. ج 78, 96 جنيه)
-    t_no_pack = re.sub(r'\b\d+\s*(?:ج|جنيه|س\.ج|س\.ق)\b', ' ', t_no_pack)
-    t_no_pack = re.sub(r'\b(?:ج|جنيه|س\.ج|س\.ق)\s*\d+\b', ' ', t_no_pack)
-    
-    # 2. Extract explicit pharmaceutical units (e.g. 2 مجم, 500mg, 1gm, 5 رسم)
-    explicit = set()
-    unit_pattern = r'مجم|جم|مج|غم|وحدة|ميكرو|رسم|مسر|mg|gm|g|mcg|iu'
-    for n, unit in re.findall(rf'\b(\d+(?:\.\d+)?)\s*({unit_pattern})\b', t_no_pack, flags=re.IGNORECASE):
-        val = float(n)
-        val_str = str(int(val)) if val.is_integer() else str(val)
-        explicit.add(val_str)
-        if unit.lower() in ['gm', 'g', 'جم', 'غم']:
-            mg_val = val * 1000.0
-            explicit.add(str(int(mg_val)) if mg_val.is_integer() else str(mg_val))
-        elif unit.lower() in ['mg', 'مجم', 'مج', 'رسم', 'مسر']:
-            g_val = val / 1000.0
-            if g_val.is_integer():
-                explicit.add(str(int(g_val)))
-    for unit, n in re.findall(rf'\b({unit_pattern})\s*(\d+(?:\.\d+)?)\b', t_no_pack, flags=re.IGNORECASE):
-        val = float(n)
-        val_str = str(int(val)) if val.is_integer() else str(val)
-        explicit.add(val_str)
-        if unit.lower() in ['gm', 'g', 'جم', 'غم']:
-            mg_val = val * 1000.0
-            explicit.add(str(int(mg_val)) if mg_val.is_integer() else str(mg_val))
-        elif unit.lower() in ['mg', 'مجم', 'مج', 'رسم', 'مسر']:
-            g_val = val / 1000.0
-            if g_val.is_integer():
-                explicit.add(str(int(g_val)))
-        
-    if explicit:
-        return explicit
-        
-    # 3. If no explicit unit found after stripping pack counts, return remaining numbers
-    remaining = set()
-    for n in re.findall(r'\b(\d+(?:\.\d+)?)\b', t_no_pack):
-        val = float(n)
-        remaining.add(str(int(val)) if val.is_integer() else str(val))
-    return remaining
+    return set(_extract_drug_strengths_cached(text))
 
 MILK_SPECIAL_TYPES = {
     'lf': [r'\blf\b', r'\bال\s*اف\b', r'\bلاكتوز\s+فري\b', r'\blactose\s+free\b', r'خالي\s+من\s+اللاكتوز'],
@@ -193,46 +207,70 @@ MILK_SPECIAL_TYPES = {
     'premature': [r'\bpremature\b', r'\bpre\b', r'\bبري\b', r'\bبريماتيور\b', r'مبتسرين', r'خديج'],
 }
 
+_MILK_SPECIAL_COMPILED = [
+    (mtype, tuple(re.compile(pat, re.IGNORECASE) for pat in pats))
+    for mtype, pats in MILK_SPECIAL_TYPES.items()
+]
+_RE_MILK_STAGE_EXPLICIT = re.compile(r'(?:مرحله|مرحلة|stage)\s*([1-4])\b', re.IGNORECASE)
+_RE_MILK_CLEAN_1 = re.compile(r'\b(?:باكو|باكت|كرتونه|كرتونة|كرتون|علبه|علبة|كارتونة|كارتونه)\s*\d+\b')
+_RE_MILK_CLEAN_2 = re.compile(r'\b\d+\s*(?:باكو|باكت|كرتونه|كرتونة|كرتون|علبه|علبة)\b')
+_RE_MILK_CLEAN_3 = re.compile(r'\b\d+\s*(?:جم|جرام|مجم|غم|g|gm|kg|كجم|مل|ملل)\b')
+_RE_MILK_CLEAN_4 = re.compile(r'\b(?:سعر|ج|جنيه)\s*\d+\b')
+_RE_MILK_CLEAN_5 = re.compile(r'\b\d+\s*(?:سعر|ج|جنيه)\b')
+_RE_MILK_STAGE_NUM = re.compile(r'\b([1-4])\b')
+_MILK_KEYWORDS = ('لبن', 'حليب', 'نستوجين', 'بيبيلاك', 'ابتاميل', 'هيرو', 'نان', 'بيوميل', 'نيدو', 'milk', 'hero', 'nan', 'bebelac', 'aptamil', 'biomil', 'nestogen', 's26', 'similac', 'primalac')
+_RE_COMBO_RATIO = re.compile(r'\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)+')
+_RE_FLOAT_NUM = re.compile(r'\d+(?:\.\d+)?')
+
+@functools.lru_cache(maxsize=32768)
 def extract_milk_type(text: str) -> Optional[str]:
     t = clean_arabic_string(text)
-    for mtype, pats in MILK_SPECIAL_TYPES.items():
-        for pat in pats:
-            if re.search(pat, t, re.IGNORECASE):
+    for mtype, compiled_pats in _MILK_SPECIAL_COMPILED:
+        for pat in compiled_pats:
+            if pat.search(t):
                 return mtype
     return None
 
+@functools.lru_cache(maxsize=32768)
 def extract_milk_stage(text: str) -> Optional[str]:
     t = clean_arabic_string(text)
-    m_stage = re.search(r'(?:مرحله|مرحلة|stage)\s*([1-4])\b', t, re.IGNORECASE)
+    m_stage = _RE_MILK_STAGE_EXPLICIT.search(t)
     if m_stage:
         return m_stage.group(1)
-    t_clean = re.sub(r'\b(?:باكو|باكت|كرتونه|كرتونة|كرتون|علبه|علبة|كارتونة|كارتونه)\s*\d+\b', ' ', t)
-    t_clean = re.sub(r'\b\d+\s*(?:باكو|باكت|كرتونه|كرتونة|كرتون|علبه|علبة)\b', ' ', t_clean)
-    t_clean = re.sub(r'\b\d+\s*(?:جم|جرام|مجم|غم|g|gm|kg|كجم|مل|ملل)\b', ' ', t_clean)
-    t_clean = re.sub(r'\b(?:سعر|ج|جنيه)\s*\d+\b', ' ', t_clean)
-    t_clean = re.sub(r'\b\d+\s*(?:سعر|ج|جنيه)\b', ' ', t_clean)
-    m = re.search(r'\b([1-4])\b', t_clean)
+    t_clean = _RE_MILK_CLEAN_1.sub(' ', t)
+    t_clean = _RE_MILK_CLEAN_2.sub(' ', t_clean)
+    t_clean = _RE_MILK_CLEAN_3.sub(' ', t_clean)
+    t_clean = _RE_MILK_CLEAN_4.sub(' ', t_clean)
+    t_clean = _RE_MILK_CLEAN_5.sub(' ', t_clean)
+    m = _RE_MILK_STAGE_NUM.search(t_clean)
     return m.group(1) if m else None
+
+@functools.lru_cache(maxsize=32768)
+def _is_milk_item(text: str) -> bool:
+    t = clean_arabic_string(text)
+    return any(k in t for k in _MILK_KEYWORDS) or (extract_form_category(text) == 'INFANT_MILK')
+
+@functools.lru_cache(maxsize=32768)
+def _extract_combo_ratios(text: str) -> frozenset:
+    if '/' not in str(text):
+        return frozenset()
+    norm = unicodedata.normalize('NFKD', str(text)).translate(DIGITS_MAP).replace(' ', '')
+    combos = _RE_COMBO_RATIO.findall(norm)
+    if not combos:
+        return frozenset()
+    return frozenset(tuple(sorted(float(x) for x in _RE_FLOAT_NUM.findall(c))) for c in combos)
 
 def check_infant_milk_compatibility(req_text: str, cand_text: str) -> bool:
     """Guarantees zero dangerous substitutions between infant milk types (LF, HA, AR, Comfort, Premature) and stages."""
-    t_req = clean_arabic_string(req_text)
-    t_cand = clean_arabic_string(cand_text)
-    milk_kw = ['لبن', 'حليب', 'نستوجين', 'بيبيلاك', 'ابتاميل', 'هيرو', 'نان', 'بيوميل', 'نيدو', 'milk', 'hero', 'nan', 'bebelac', 'aptamil', 'biomil', 'nestogen', 's26', 'similac', 'primalac']
-    is_milk = any(k in t_req for k in milk_kw) or any(k in t_cand for k in milk_kw) or (extract_form_category(req_text) == 'INFANT_MILK') or (extract_form_category(cand_text) == 'INFANT_MILK')
-    if not is_milk:
+    if not (_is_milk_item(req_text) or _is_milk_item(cand_text)):
         return True
     
     # 1. Formula special types (LF, HA, AR, EC, Comfort, Digest, Premature) must match exactly
-    type_req = extract_milk_type(req_text)
-    type_cand = extract_milk_type(cand_text)
-    if type_req != type_cand:
+    if extract_milk_type(req_text) != extract_milk_type(cand_text):
         return False
         
     # 2. Infant milk stages (1, 2, 3, 4) must match exactly
-    stage_req = extract_milk_stage(req_text)
-    stage_cand = extract_milk_stage(cand_text)
-    if stage_req != stage_cand:
+    if extract_milk_stage(req_text) != extract_milk_stage(cand_text):
         return False
         
     return True
@@ -242,26 +280,17 @@ def check_strength_compatibility(req_text: str, cand_text: str) -> bool:
     if not check_infant_milk_compatibility(req_text, cand_text):
         return False
 
-    t_req = clean_arabic_string(req_text)
-    t_cand = clean_arabic_string(cand_text)
-            
     # 2. Multi-strength Ratios (e.g. 5/1000 vs 1000/5, 10/160/12.5)
-    r_norm = unicodedata.normalize('NFKD', str(req_text)).translate(DIGITS_MAP).replace(' ', '')
-    c_norm = unicodedata.normalize('NFKD', str(cand_text)).translate(DIGITS_MAP).replace(' ', '')
-    combos1 = re.findall(r'\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)+', r_norm)
-    combos2 = re.findall(r'\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)+', c_norm)
-    if combos1 or combos2:
-        if not (combos1 and combos2):
-            return False
-        set1 = {tuple(sorted(float(x) for x in re.findall(r'\d+(?:\.\d+)?', c))) for c in combos1}
-        set2 = {tuple(sorted(float(x) for x in re.findall(r'\d+(?:\.\d+)?', c))) for c in combos2}
+    set1 = _extract_combo_ratios(req_text)
+    set2 = _extract_combo_ratios(cand_text)
+    if set1 or set2:
         return set1 == set2
 
     # 3. Smart Active Ingredient Strengths (pack counts stripped)
-    s_req = extract_drug_strengths_smart(t_req)
-    s_cand = extract_drug_strengths_smart(t_cand)
+    s_req = _extract_drug_strengths_cached(req_text)
+    s_cand = _extract_drug_strengths_cached(cand_text)
     if s_req and s_cand:
-        return bool(s_req & s_cand)
+        return not s_req.isdisjoint(s_cand)
         
     return True
 
@@ -528,7 +557,8 @@ MODIFIERS = {
     'eva': ['ايفا', 'eva'],
 }
 
-def extract_modifiers(text: str) -> set:
+@functools.lru_cache(maxsize=32768)
+def _extract_modifiers_cached(text: str) -> frozenset:
     t = clean_arabic_string(text)
     words = set(t.split())
     if is_arabic_text_reversed(text):
@@ -536,15 +566,17 @@ def extract_modifiers(text: str) -> set:
         words |= set(t_unrev.split())
         t = f"{t} {t_unrev}"
 
+    padded = f' {t} '
     found = set()
     for mod_name, aliases in MODIFIERS.items():
         for a in aliases:
-            if a in words or (len(a) >= 3 and f' {a} ' in f' {t} '):
+            if a in words or (len(a) >= 3 and f' {a} ' in padded):
                 found.add(mod_name)
                 break
-    return found
+    return frozenset(found)
+
+def extract_modifiers(text: str) -> set:
+    return set(_extract_modifiers_cached(text))
 
 def check_modifier_compatibility(req_text: str, cand_text: str) -> bool:
-    mods_req = extract_modifiers(req_text)
-    mods_cand = extract_modifiers(cand_text)
-    return mods_req == mods_cand
+    return _extract_modifiers_cached(req_text) == _extract_modifiers_cached(cand_text)

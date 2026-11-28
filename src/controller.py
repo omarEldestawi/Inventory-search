@@ -7,6 +7,10 @@ thread-safe worker bridge (ProcurementEngineBridge) for GUI integration.
 import os
 import re
 import queue
+import hashlib
+import pickle
+import tempfile
+import concurrent.futures
 import logging
 import threading
 import traceback
@@ -316,14 +320,91 @@ DEFAULT_RECOVERY_CONFIG_HASH = "v26_bounded_default"
 
 
 class CatalogCache:
-    """Thread-safe in-memory cache for parsed catalog DataFrames with fingerprint validation."""
-    def __init__(self):
+    """Thread-safe in-memory + optional persistent disk cache for parsed catalog DataFrames with fingerprint validation."""
+    def __init__(self, disk_cache_dir: Optional[str] = None):
         self._cache: Dict[str, pd.DataFrame] = {}
         self._fingerprints: Dict[str, FileFingerprint] = {}
         self._lock = threading.Lock()
+        self._explicit_disk_cache_dir: Optional[str] = disk_cache_dir
         self.current_parser_revision: str = PARSER_REVISION
         self.current_ocr_model_version: str = DEFAULT_OCR_MODEL_VERSION
         self.current_recovery_config_hash: str = DEFAULT_RECOVERY_CONFIG_HASH
+
+    def _get_disk_cache_dir(self) -> Optional[str]:
+        if self._explicit_disk_cache_dir is not None:
+            return self._explicit_disk_cache_dir or None
+        if os.environ.get("EPO_DISK_CACHE", "1") == "0":
+            return None
+        # Keep existing pytest runs hermetic unless a test explicitly passes disk_cache_dir
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        local_app_data = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        return os.path.join(local_app_data, "EgyptianPharmaOptimizer", "catalog_cache")
+
+    def _disk_cache_path(self, norm_path: str) -> Optional[str]:
+        cache_dir = self._get_disk_cache_dir()
+        if not cache_dir:
+            return None
+        canonical = os.path.normcase(os.path.realpath(os.path.abspath(norm_path)))
+        key_hash = hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()
+        return os.path.join(cache_dir, f"{key_hash}.pkl")
+
+    def _save_to_disk_locked(self, norm_path: str, df: pd.DataFrame, fp: Optional[FileFingerprint]) -> None:
+        if df is None or df.empty or fp is None:
+            return
+        cache_path = self._disk_cache_path(norm_path)
+        if not cache_path:
+            return
+        tmp_path = None
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(cache_path),
+                prefix=".cat_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                pickle.dump((df, fp), tmp, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
+        except Exception as exc:
+            logger.debug(f"CatalogCache disk write skipped for '{norm_path}': {exc}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _load_from_disk_locked(self, norm_path: str) -> Optional[tuple[pd.DataFrame, FileFingerprint]]:
+        cache_path = self._disk_cache_path(norm_path)
+        if not cache_path or not os.path.isfile(cache_path):
+            return None
+        try:
+            with open(cache_path, "rb") as stream:
+                payload = pickle.load(stream)
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                return None
+            df, fp = payload
+            if not isinstance(df, pd.DataFrame) or df.empty or not isinstance(fp, FileFingerprint):
+                return None
+            return df, fp
+        except Exception as exc:
+            logger.debug(f"CatalogCache disk read invalidated for '{norm_path}': {exc}")
+            try:
+                os.remove(cache_path)
+            except OSError:
+                pass
+            return None
+
+    def _remove_from_disk_locked(self, norm_path: str) -> None:
+        cache_path = self._disk_cache_path(norm_path)
+        if cache_path and os.path.isfile(cache_path):
+            try:
+                os.remove(cache_path)
+            except OSError:
+                pass
 
     def set_active_versions(
         self,
@@ -363,10 +444,16 @@ class CatalogCache:
         with self._lock:
             norm = os.path.normpath(os.path.abspath(file_path))
             df = self._cache.get(norm)
-            if df is None:
-                return None
             fp = self._fingerprints.get(norm)
-            if fp is None or not fp.is_current(norm):
+            from_disk = False
+            if df is None:
+                loaded = self._load_from_disk_locked(norm)
+                if loaded is None:
+                    return None
+                df, fp = loaded
+                from_disk = True
+
+            if fp is None:
                 self._cache.pop(norm, None)
                 self._fingerprints.pop(norm, None)
                 return None
@@ -378,13 +465,20 @@ class CatalogCache:
             ):
                 self._cache.pop(norm, None)
                 self._fingerprints.pop(norm, None)
+                if from_disk:
+                    self._remove_from_disk_locked(norm)
                 return None
-            # Validate through validate_cached_catalog
+            # Validate through validate_cached_catalog (single SHA-256 + corrections check)
             verified = validate_cached_catalog(df, norm)
             if verified is None:
                 self._cache.pop(norm, None)
                 self._fingerprints.pop(norm, None)
+                if from_disk:
+                    self._remove_from_disk_locked(norm)
                 return None
+            if from_disk:
+                self._cache[norm] = df
+                self._fingerprints[norm] = fp
             out = df.copy(deep=True)
             out.attrs = dict(df.attrs)
             return out
@@ -426,6 +520,7 @@ class CatalogCache:
                     and os.path.normcase(os.path.realpath(res.fingerprint.path)) == os.path.normcase(os.path.realpath(norm))
                 ):
                     self._fingerprints[norm] = res.fingerprint
+                    self._save_to_disk_locked(norm, stored, res.fingerprint)
                 else:
                     self._fingerprints.pop(norm, None)
             else:
@@ -438,6 +533,7 @@ class CatalogCache:
             norm = os.path.normpath(os.path.abspath(file_path))
             self._cache.pop(norm, None)
             self._fingerprints.pop(norm, None)
+            self._remove_from_disk_locked(norm)
 
     def clear(self):
         with self._lock:
@@ -639,16 +735,90 @@ def inspect_catalog(catalog_file: str, refresh: bool = False, include_correction
     return res
 
 
-def inspect_catalog_batch_in_process(paths, refresh, connection):
-    """Send each PDF inspection result back to the GUI from a worker process."""
-    with connection:
+def _inspect_single_catalog_worker(path: str, refresh: bool):
+    """Top-level picklable worker for parallel multi-PDF catalog inspection."""
+    try:
+        return path, inspect_catalog(path, refresh=refresh), None
+    except Exception as exc:
+        return path, None, str(exc)
+
+
+def inspect_catalogs_parallel(paths: List[str], refresh: bool = False, max_workers: Optional[int] = None) -> Dict[str, CatalogResult]:
+    """Inspects multiple catalog files in parallel across worker processes when len(paths) > 1."""
+    results: Dict[str, CatalogResult] = {}
+    if not paths:
+        return results
+    if len(paths) == 1:
+        results[paths[0]] = inspect_catalog(paths[0], refresh=refresh)
+        return results
+
+    workers = max_workers or min(len(paths), 4, os.cpu_count() or 2)
+    if workers <= 1:
         for path in paths:
+            results[path] = inspect_catalog(path, refresh=refresh)
+        return results
+
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
+        future_map = {executor.submit(_inspect_single_catalog_worker, path, refresh): path for path in paths}
+        for future in concurrent.futures.as_completed(future_map):
+            path = future_map[future]
             try:
-                result = inspect_catalog(path, refresh=refresh)
+                res_path, result, err = future.result()
+                if result is not None:
+                    results[res_path] = result
+                else:
+                    logger.warning(f"Parallel inspection failed for {path}: {err}")
+                    results[path] = inspect_catalog(path, refresh=refresh)
             except Exception as exc:
-                connection.send((path, None, str(exc)))
-            else:
-                connection.send((path, result, None))
+                logger.warning(f"Parallel worker crashed for {path}: {exc}")
+                results[path] = inspect_catalog(path, refresh=refresh)
+    return results
+
+
+def inspect_catalog_batch_in_process(paths, refresh, connection):
+    """Send each PDF inspection result back to the GUI from worker process(es), parallelizing multi-PDF batches."""
+    with connection:
+        path_list = list(paths)
+        if len(path_list) <= 1:
+            for path in path_list:
+                try:
+                    result = inspect_catalog(path, refresh=refresh)
+                except Exception as exc:
+                    connection.send((path, None, str(exc)))
+                else:
+                    connection.send((path, result, None))
+            return
+
+        workers = min(len(path_list), 4, os.cpu_count() or 2)
+        if workers <= 1:
+            for path in path_list:
+                try:
+                    result = inspect_catalog(path, refresh=refresh)
+                except Exception as exc:
+                    connection.send((path, None, str(exc)))
+                else:
+                    connection.send((path, result, None))
+            return
+
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
+                future_map = {executor.submit(_inspect_single_catalog_worker, path, refresh): path for path in path_list}
+                for future in concurrent.futures.as_completed(future_map):
+                    orig_path = future_map[future]
+                    try:
+                        res_path, result, error = future.result()
+                        connection.send((res_path, result, error))
+                    except Exception as exc:
+                        connection.send((orig_path, None, str(exc)))
+        except Exception as pool_exc:
+            logger.debug(f"Parallel PDF pool fallback to sequential: {pool_exc}")
+            for path in path_list:
+                try:
+                    result = inspect_catalog(path, refresh=refresh)
+                except Exception as exc:
+                    connection.send((path, None, str(exc)))
+                else:
+                    connection.send((path, result, None))
 
 
 def is_replacement_quality_degraded(

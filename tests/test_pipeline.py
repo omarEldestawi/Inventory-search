@@ -462,7 +462,7 @@ class TestTier2BoundaryAndCornerCases:
         """Tier 2: When the default output file is locked/open in Excel, falls back to timestamped file."""
         import datetime
         today_str = datetime.date.today().strftime("%Y-%m-%d")
-        locked_filename = f"Procurement_Order_Optimized_{today_str}.xlsx"
+        locked_filename = f"أفضل_اسعار_{today_str}.xlsx"
         locked_filepath = os.path.join(temp_output_dir, locked_filename)
 
         # Simulate Excel holding an open write lock on Windows

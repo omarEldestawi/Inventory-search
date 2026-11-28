@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.2).
+PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.3).
 Bundles CustomTkinter, PyMuPDF, RapidFuzz, SQLite Medication DB, Arabic OCR ONNX models, and assets.
 """
 import argparse
@@ -183,6 +183,13 @@ def build():
         "--hidden-import", "src.manual_search_window",
         "--hidden-import", "src.manual_search_adapter",
         "--hidden-import", "src.box_ocr_service",
+        "--exclude-module", "pytest",
+        "--exclude-module", "fastapi",
+        "--exclude-module", "uvicorn",
+        "--exclude-module", "starlette",
+        "--exclude-module", "dulwich",
+        "--exclude-module", "reportlab",
+        "--exclude-module", "tkinter.test",
     ]
 
     for d in datas:
@@ -222,7 +229,7 @@ def main():
     build()
     if args.iscc:
         subprocess.run([str(args.iscc.resolve()), "installer.iss"], cwd=ROOT, check=True, timeout=600)
-        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.2.exe"
+        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.3.exe"
         if installer.stat().st_size > MAX_INSTALLER_BYTES:
             raise ValueError("Installer exceeds 150 MiB")
         print(f"Installer SHA-256: {_sha256(installer)}")

@@ -225,6 +225,8 @@ ARABIC_CHAR_MAP = {
     'ﻥ': 'ن',  # U+FEE5 Isolated Noon
 }
 
+ARABIC_CHAR_TRANS = str.maketrans(ARABIC_CHAR_MAP)
+
 
 GREEK_ARABIC_MAP = {
     'ϳ': 'ي',
@@ -665,14 +667,14 @@ def fix_spaced_and_reversed_digits(text: str) -> str:
     t = re.sub(r'(?<![\d/.,])(\d(?:\s+\d)+)(?![\d/.,])', lambda m: m.group(1).replace(' ', ''), t)
     return t
 
+@functools.lru_cache(maxsize=32768)
 def is_arabic_text_reversed(text: str) -> bool:
     """Evaluates whether an Arabic string has reversed letter stream order."""
     if not text:
         return False
     t_clean = strip_illegal_characters(str(text))
     t_clean = decode_custom_catalog_glyphs(t_clean)
-    for src, dst in ARABIC_CHAR_MAP.items():
-        t_clean = t_clean.replace(src, dst)
+    t_clean = t_clean.translate(ARABIC_CHAR_TRANS)
     norm = unicodedata.normalize('NFKD', t_clean)
     # Unify Persian/Urdu variants before checking tokens
     norm = norm.replace('ی', 'ي').replace('ک', 'ك').replace('ہ', 'ه')
@@ -710,6 +712,7 @@ def is_arabic_text_reversed(text: str) -> bool:
             fwd_score += 3
     return rev_score > fwd_score
 
+@functools.lru_cache(maxsize=32768)
 def unreverse_arabic_text(text: str, force_reverse: Optional[bool] = None) -> str:
     """Detects reversed Arabic text inside PDF-extracted text and restores natural reading order without corrupting digits or forward text."""
     if not text or not isinstance(text, str):
@@ -801,8 +804,7 @@ def unreverse_arabic_text(text: str, force_reverse: Optional[bool] = None) -> st
     text = fix_spaced_and_reversed_digits(text)
 
     # Normalize unicode presentation forms AFTER reversing word characters so ligatures (like Lam-Alef) preserve correct letter order
-    for src, dst in ARABIC_CHAR_MAP.items():
-        text = text.replace(src, dst)
+    text = text.translate(ARABIC_CHAR_TRANS)
     text = unicodedata.normalize('NFKD', str(text))
     text = text.translate(EASTERN_ARABIC_DIGITS)
     text = text.replace('ی', 'ي').replace('ک', 'ك').replace('ہ', 'ه')
@@ -856,6 +858,7 @@ def resolve_group_arabic_direction(rows: Sequence[Sequence[Any]], name_col: int)
     return "unknown"
 
 
+@functools.lru_cache(maxsize=32768)
 def pre_tokenize_pharma_string(text: str) -> str:
     """
     Decouples glued numbers, dosage units, and packaging forms in pharmaceutical names.
@@ -867,9 +870,7 @@ def pre_tokenize_pharma_string(text: str) -> str:
         return ""
     t = strip_illegal_characters(str(text))
     t = decode_custom_catalog_glyphs(t)
-    t = t.translate(EASTERN_ARABIC_DIGITS)
-    for src, dst in ARABIC_CHAR_MAP.items():
-        t = t.replace(src, dst)
+    t = t.translate(EASTERN_ARABIC_DIGITS).translate(ARABIC_CHAR_TRANS)
     
     # Decouple punctuation attached to letters/digits
     t = re.sub(r'([)\]}>(])([a-zA-Z\u0600-\u06ff])', r'\1 \2', t)
@@ -906,15 +907,14 @@ def pre_tokenize_pharma_string(text: str) -> str:
     return re.sub(r'\s+', ' ', t).strip()
 
 
+@functools.lru_cache(maxsize=32768)
 def normalize_drug_text(text: str) -> str:
     """Canonical text normalizer based on medicine-price-comparator-new skill with pre-tokenization."""
     if not text:
         return ""
     text = pre_tokenize_pharma_string(text)
     text = strip_illegal_characters(text)
-    t = unicodedata.normalize('NFKD', str(text)).translate(EASTERN_ARABIC_DIGITS)
-    for src, dst in ARABIC_CHAR_MAP.items():
-        t = t.replace(src, dst)
+    t = unicodedata.normalize('NFKD', str(text)).translate(EASTERN_ARABIC_DIGITS).translate(ARABIC_CHAR_TRANS)
     t = t.replace('/', ' ').replace('٫', '.').replace('،', ',').replace('٪', '%')
     t = re.sub(r'[ـ]', '', t)
     t = re.sub(r'([a-zA-Z؀-ۿ])(\d)', r'\\g<1> \\g<2>', t)
@@ -941,6 +941,16 @@ CANONICAL_NOISE_WORDS = [
     'شاور', 'استحلاب', 'وريدي', 'عضل', 'فوم', 'سولوستار', 'فليكس', 'قلم',
     'مجم', 'مج', 'mg', 'جم', 'جرام', 'g', 'gm', 'مكجم', 'mcg', 'مل', 'ملل', 'ml', 'ج', 'س'
 ]
+
+_CANONICAL_NOISE_WORDS_SORTED = sorted(CANONICAL_NOISE_WORDS, key=len, reverse=True)
+_CANONICAL_NOISE_RE_PADDED = re.compile(
+    r'\s+(?:' + '|'.join(re.escape(w) for w in _CANONICAL_NOISE_WORDS_SORTED) + r')(?=\s)'
+)
+_CANONICAL_NOISE_RE_SPACED = re.compile(
+    r' (?:' + '|'.join(re.escape(w) for w in _CANONICAL_NOISE_WORDS_SORTED) + r')(?= )'
+)
+_NUM_TOKEN_RE = re.compile(r'\b\d+(?:\.\d+)?\b')
+_SPACED_NUM_RE = re.compile(r' \d+(?:\.\d+)? ')
 
 ARABIC_TO_ENGLISH_BRANDS = {
     'ماي كري': 'mami care',
@@ -2091,10 +2101,9 @@ def _extract_canonical_brand_cached(text: str) -> str:
     
     # 2. Strip noise words and isolated numbers cleanly
     t_padded = f" {t} "
-    for w in sorted(CANONICAL_NOISE_WORDS, key=len, reverse=True):
-        t_padded = re.sub(rf'\s+{re.escape(w)}\s+', ' ', t_padded)
-    t_padded = re.sub(r'\b\d+(?:\.\d+)?\b', ' ', t_padded)
-    t_clean = t_padded.strip()
+    t_padded = _CANONICAL_NOISE_RE_PADDED.sub('', t_padded)
+    t_padded = _NUM_TOKEN_RE.sub(' ', t_padded)
+    t_clean = re.sub(r'\s+', ' ', t_padded).strip()
     
     # 3. Match against Arabic brands
     if len(_SORTED_ARABIC_BRANDS) != len(ARABIC_TO_ENGLISH_BRANDS):
@@ -2162,6 +2171,7 @@ def _extract_canonical_brand_cached(text: str) -> str:
     return ""
 
 
+@functools.lru_cache(maxsize=32768)
 def normalize_arabic_text(text: str) -> str:
     """Normalize Arabic string for fuzzy matching."""
     if not text or not isinstance(text, str):
@@ -2178,8 +2188,7 @@ def normalize_arabic_text(text: str) -> str:
     text = re.sub(r'[ؗ-ًؚ-ْـ]', '', text)
     
     # Normalize characters
-    for src, dst in ARABIC_CHAR_MAP.items():
-        text = text.replace(src, dst)
+    text = text.translate(ARABIC_CHAR_TRANS)
         
     # Remove price update tags & noise
     text = re.sub(r'س\s*[.\-_]?\s*[جق]', '', text)
@@ -2276,13 +2285,12 @@ def is_catalog_noise(text: str) -> bool:
             return True
     return False
 
+@functools.lru_cache(maxsize=32768)
 def parse_dosage_and_pack(item_name: str):
     """Extract dosage strengths and pack sizes from item name."""
     if not item_name:
         return '', ''
-    text = str(item_name).translate(EASTERN_ARABIC_DIGITS)
-    for src, dst in ARABIC_CHAR_MAP.items():
-        text = text.replace(src, dst)
+    text = str(item_name).translate(EASTERN_ARABIC_DIGITS).translate(ARABIC_CHAR_TRANS)
     text = text.replace('ی', 'ي').replace('ک', 'ك').replace('ہ', 'ه')
     
     # Decouple letters and digits while preserving decimals

@@ -1029,13 +1029,7 @@ def run_procurement_pipeline(
         report_gen = ArabicExcelReportGenerator(results, output_dir=output_dir)
         primary_report_path = report_gen.generate(custom_date_str=custom_date_str)
         primary_report_path = os.path.abspath(primary_report_path)
-
-        # Resolve Arabic alias path
-        today_date = datetime.date.today()
-        today_str = custom_date_str or today_date.strftime("%Y-%m-%d")
-        expected_arabic_filename = f"أفضل_اسعار_{today_str}.xlsx"
-        arabic_candidate = os.path.abspath(os.path.join(output_dir, expected_arabic_filename))
-        arabic_report_path = arabic_candidate if os.path.exists(arabic_candidate) else primary_report_path
+        arabic_report_path = primary_report_path
 
         event("excel_end")
         current_stage = "completed"

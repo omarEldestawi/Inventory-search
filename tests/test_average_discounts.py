@@ -536,44 +536,35 @@ class TestRequirementR3ExcelReportingAndAccounting:
         }
 
     def test_dual_workbook_generation_and_sheet_parity(self, sample_report_payload):
-        """ArabicExcelReportGenerator produces both primary and Arabic workbooks with no standalone discounts sheet."""
+        """ArabicExcelReportGenerator produces a single Arabic workbook with no standalone discounts sheet."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             generator = ArabicExcelReportGenerator(sample_report_payload, output_dir=tmp_dir)
             primary_path = generator.generate(custom_date_str="2026-10-18")
 
-            # Check primary workbook
+            # Check single Arabic workbook
             assert os.path.isfile(primary_path)
-            assert "Procurement_Order_Optimized_2026-10-18.xlsx" in os.path.basename(primary_path)
+            assert os.path.basename(primary_path) == "أفضل_اسعار_2026-10-18.xlsx"
+            assert not os.path.exists(os.path.join(tmp_dir, "Procurement_Order_Optimized_2026-10-18.xlsx"))
 
-            # Check Arabic workbook
-            arabic_name = f"أفضل_اسعار_2026-10-18.xlsx"
-            arabic_path = os.path.join(tmp_dir, arabic_name)
-            assert os.path.isfile(arabic_path)
-
-            wb_primary = openpyxl.load_workbook(primary_path)
-            wb_arabic = openpyxl.load_workbook(arabic_path)
-
-            # Assert identical sheets
-            assert wb_primary.sheetnames == wb_arabic.sheetnames
-            assert "المقارنة الشاملة وتوزيع الأصناف" in wb_primary.sheetnames
+            wb_arabic = openpyxl.load_workbook(primary_path)
+            assert "المقارنة الشاملة وتوزيع الأصناف" in wb_arabic.sheetnames
             # R1: Standalone discounts sheet must NOT exist
-            assert "أصناف بخصم أعلى من المرجح" not in wb_primary.sheetnames
             assert "أصناف بخصم أعلى من المرجح" not in wb_arabic.sheetnames
 
     def test_right_to_left_on_100_percent_of_sheets_in_both_workbooks(self, sample_report_payload):
-        """ws.views.sheetView[0].rightToLeft is True on 100% of sheets in both workbooks."""
+        """ws.views.sheetView[0].rightToLeft is True on 100% of sheets in the generated workbook."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             generator = ArabicExcelReportGenerator(sample_report_payload, output_dir=tmp_dir)
             primary_path = generator.generate(custom_date_str="2026-10-18")
             arabic_path = os.path.join(tmp_dir, "أفضل_اسعار_2026-10-18.xlsx")
+            assert os.path.abspath(primary_path) == os.path.abspath(arabic_path)
 
-            for wb_path in [primary_path, arabic_path]:
-                wb = openpyxl.load_workbook(wb_path)
-                for sheetname in wb.sheetnames:
-                    ws = wb[sheetname]
-                    assert ws.views.sheetView[0].rightToLeft is True, (
-                        f"Sheet '{sheetname}' in {os.path.basename(wb_path)} does not have rightToLeft = True"
-                    )
+            wb = openpyxl.load_workbook(primary_path)
+            for sheetname in wb.sheetnames:
+                ws = wb[sheetname]
+                assert ws.views.sheetView[0].rightToLeft is True, (
+                    f"Sheet '{sheetname}' in {os.path.basename(primary_path)} does not have rightToLeft = True"
+                )
 
     def test_per_warehouse_above_average_discounts_secondary_table_and_styling(self, sample_report_payload):
         """
