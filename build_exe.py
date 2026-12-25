@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.3).
+PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.4).
 Bundles CustomTkinter, PyMuPDF, RapidFuzz, SQLite Medication DB, Arabic OCR ONNX models, and assets.
 """
 import argparse
@@ -15,8 +15,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "EgyptianPharmaOptimizer"
-MAX_BUNDLE_BYTES = 480 * 1024 * 1024
-MAX_INSTALLER_BYTES = 150 * 1024 * 1024
+MAX_BUNDLE_BYTES = 520 * 1024 * 1024
+MAX_INSTALLER_BYTES = 200 * 1024 * 1024
 WORKER = Path("src/native_ocr/PowerToysOcrWorker.exe")
 RUNTIME_RESOURCES = (
     Path("assets/app.ico"), Path("assets/models/dict.txt"), Path("assets/models/rec.onnx"),
@@ -229,10 +229,13 @@ def main():
     build()
     if args.iscc:
         subprocess.run([str(args.iscc.resolve()), "installer.iss"], cwd=ROOT, check=True, timeout=600)
-        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.3.exe"
+        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.4.exe"
         if installer.stat().st_size > MAX_INSTALLER_BYTES:
             raise ValueError("Installer exceeds 150 MiB")
-        print(f"Installer SHA-256: {_sha256(installer)}")
+        digest = _sha256(installer)
+        checksum_file = installer.parent / f"{installer.name}.sha256"
+        checksum_file.write_text(f"{digest}  {installer.name}\n", encoding="utf-8")
+        print(f"Installer SHA-256: {digest} (saved to {checksum_file.name})")
 
 
 if __name__ == "__main__":

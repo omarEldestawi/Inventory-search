@@ -150,11 +150,12 @@ class ManualSearchWindow(ctk.CTkToplevel):
         self.search_entry = ctk.CTkEntry(
             controls_frame,
             textvariable=self._search_var,
-            placeholder_text="🔍 ابحث باسم الدواء التجاري أو العلمي... / Search brand or generic name...",
+            placeholder_text="🔍 ابحث باسم الدواء (من حرفين فأكثر)... / Search medicine name (2+ letters)...",
             font=_get_font(13),
             height=38,
         )
         self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        self._bind_entry_clipboard_support()
 
         # Warehouse Filter Dropdown
         warehouses = self._get_active_warehouses()
@@ -270,6 +271,108 @@ class ManualSearchWindow(ctk.CTkToplevel):
             anchor="e",
         )
         self.error_label.grid(row=0, column=1, sticky="e")
+
+    # -----------------------------------------------------------------
+    # Clipboard & Keyboard Layout Support (English & Arabic)
+    # -----------------------------------------------------------------
+    def _bind_entry_clipboard_support(self):
+        """Enables Ctrl+V/C/X/A regardless of keyboard layout (Arabic/English) and adds right-click menu."""
+        inner = getattr(self.search_entry, "_entry", self.search_entry)
+
+        self._entry_menu = tk.Menu(self, tearoff=0)
+        self._entry_menu.add_command(label="لصق / Paste", command=self._paste_into_search_entry)
+        self._entry_menu.add_command(label="نسخ / Copy", command=self._copy_from_search_entry)
+        self._entry_menu.add_command(label="قص / Cut", command=self._cut_from_search_entry)
+        self._entry_menu.add_separator()
+        self._entry_menu.add_command(label="تحديد الكل / Select All", command=self._select_all_search_entry)
+
+        inner.bind("<Control-KeyPress>", self._on_entry_ctrl_key, add="+")
+        inner.bind("<Shift-Insert>", lambda _e: (self._paste_into_search_entry(), "break")[1], add="+")
+        inner.bind("<Button-3>", self._show_entry_context_menu, add="+")
+
+    def _on_entry_ctrl_key(self, event):
+        """Handles Ctrl+V/C/X/A by Windows virtual keycode so shortcuts work under Arabic keyboard layout."""
+        kc = getattr(event, "keycode", None)
+        ks = (getattr(event, "keysym", "") or "").lower()
+        if kc == 86 or ks == "v":
+            self._paste_into_search_entry()
+            return "break"
+        if kc == 67 or ks == "c":
+            self._copy_from_search_entry()
+            return "break"
+        if kc == 88 or ks == "x":
+            self._cut_from_search_entry()
+            return "break"
+        if kc == 65 or ks == "a":
+            self._select_all_search_entry()
+            return "break"
+        return None
+
+    def _show_entry_context_menu(self, event):
+        try:
+            self.search_entry.focus_set()
+            self._entry_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self._entry_menu.grab_release()
+            except Exception:
+                pass
+        return "break"
+
+    def _paste_into_search_entry(self):
+        """Pastes clipboard text cleanly into the search entry, replacing any selection."""
+        inner = getattr(self.search_entry, "_entry", self.search_entry)
+        try:
+            clip = self.clipboard_get()
+        except tk.TclError:
+            return
+        if not clip:
+            return
+        clean_clip = " ".join(str(clip).splitlines()).strip()
+        if not clean_clip:
+            return
+        try:
+            self.search_entry.focus_set()
+            if getattr(self.search_entry, "_is_placeholder_active", False):
+                self.search_entry._deactivate_placeholder()
+            if inner.selection_present():
+                inner.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            inner.insert(tk.INSERT, clean_clip)
+        except tk.TclError:
+            self._search_var.set(clean_clip)
+
+    def _copy_from_search_entry(self):
+        inner = getattr(self.search_entry, "_entry", self.search_entry)
+        try:
+            if inner.selection_present():
+                text = inner.selection_get()
+            else:
+                text = self._search_var.get()
+            if text:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+        except tk.TclError:
+            pass
+
+    def _cut_from_search_entry(self):
+        inner = getattr(self.search_entry, "_entry", self.search_entry)
+        try:
+            if inner.selection_present():
+                text = inner.selection_get()
+                self.clipboard_clear()
+                self.clipboard_append(text)
+                inner.delete(tk.SEL_FIRST, tk.SEL_LAST)
+        except tk.TclError:
+            pass
+
+    def _select_all_search_entry(self):
+        inner = getattr(self.search_entry, "_entry", self.search_entry)
+        try:
+            self.search_entry.focus_set()
+            inner.select_range(0, tk.END)
+            inner.icursor(tk.END)
+        except tk.TclError:
+            pass
 
     # -----------------------------------------------------------------
     # Event Handlers & Debounce
@@ -532,7 +635,9 @@ class ManualSearchWindow(ctk.CTkToplevel):
         if res.error:
             new_status = f"❌ خطأ أثناء البحث: {res.error}"
         elif res.total_matches == 0:
-            if res.query:
+            if res.query and len(res.query.strip()) < 2:
+                new_status = "⌨️ اكتب حرفين على الأقل للبحث / Type at least 2 letters to search"
+            elif res.query:
                 new_status = f"❌ لم يتم العثور على أدوية مطابقة لبحثك: '{res.query}'"
             else:
                 new_status = "🔍 لا توجد أدوية مطابقة في الكتالوجات النشطة."

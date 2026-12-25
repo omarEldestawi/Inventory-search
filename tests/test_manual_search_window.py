@@ -753,5 +753,69 @@ class TestActiveCatalogResolutionAndProcurementDecoupling(unittest.TestCase):
                 pass
 
 
+class TestTwoLetterSearchAndClipboardPaste(unittest.TestCase):
+    """Category 11: 2-letter interactive matching (EN/AR) and layout-independent paste."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df = pd.DataFrame([
+            {"warehouse_name": "WhA", "item_name": "Panadol Extra Tab", "base_price": 45.0, "discount_rate": 0.15, "stock_status": True},
+            {"warehouse_name": "WhA", "item_name": "Cataflam 50mg Tab", "base_price": 50.0, "discount_rate": 0.20, "stock_status": True},
+            {"warehouse_name": "WhB", "item_name": "أموكسيل 500 مجم كبسول", "base_price": 35.0, "discount_rate": 0.12, "stock_status": True},
+            {"warehouse_name": "WhB", "item_name": "Augmentin 1g Tab", "base_price": 100.0, "discount_rate": 0.18, "stock_status": True},
+        ])
+        cls.cat_path = create_test_catalog(cls.df)
+
+    @classmethod
+    def tearDownClass(cls):
+        global_catalog_cache.remove(cls.cat_path)
+        try:
+            os.remove(cls.cat_path)
+        except OSError:
+            pass
+
+    def test_01_single_letter_does_not_match(self):
+        adapter = ManualSearchAdapter([self.cat_path])
+        res = adapter.search("p")
+        self.assertEqual(res.total_matches, 0)
+        self.assertEqual(res.candidates, [])
+
+    def test_02_two_letters_english_prefix_matches(self):
+        adapter = ManualSearchAdapter([self.cat_path])
+        res = adapter.search("pa")
+        names = [c.medicine_name for c in res.candidates]
+        self.assertIn("Panadol Extra Tab", names)
+        self.assertNotIn("Cataflam 50mg Tab", names)
+
+    def test_03_two_letters_arabic_normalized_prefix_matches(self):
+        adapter = ManualSearchAdapter([self.cat_path])
+        # Search with plain alef "ام" matches "أموكسيل"
+        res = adapter.search("ام")
+        names = [c.medicine_name for c in res.candidates]
+        self.assertIn("أموكسيل 500 مجم كبسول", names)
+
+    def test_04_multi_token_and_substring_matching(self):
+        adapter = ManualSearchAdapter([self.cat_path])
+        res_multi = adapter.search("ca 50")
+        self.assertEqual([c.medicine_name for c in res_multi.candidates], ["Cataflam 50mg Tab"])
+        res_sub = adapter.search("dol")
+        self.assertEqual([c.medicine_name for c in res_sub.candidates], ["Panadol Extra Tab"])
+
+    def test_05_paste_works_under_arabic_keyboard_layout_keycode(self):
+        app = get_shared_app()
+        win = app._open_manual_search_window()
+        try:
+            win.clipboard_clear()
+            win.clipboard_append("Panadol\nExtra")
+            fake_event = MagicMock()
+            fake_event.keycode = 86  # Windows VK_V regardless of Arabic layout
+            fake_event.keysym = "Arabic_ra"
+            ret = win._on_entry_ctrl_key(fake_event)
+            self.assertEqual(ret, "break")
+            self.assertEqual(win._search_var.get(), "Panadol Extra")
+        finally:
+            win._on_close()
+
+
 if __name__ == "__main__":
     unittest.main()

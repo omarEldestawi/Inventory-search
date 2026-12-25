@@ -1,13 +1,28 @@
 # -*- coding: utf-8 -*-
+import hashlib
+import io
+import json
+import os
 import pytest
 from unittest.mock import patch, MagicMock
+
 from src.updater import (
+    API_URL,
     parse_version,
     is_newer_version,
     check_for_updates,
+    download_installer,
+    apply_update_and_restart,
     UpdateCheckResult,
     AutoUpdateManager,
+    _sanitize_version,
+    _validate_https_url,
+    ALLOWED_DOWNLOAD_HOSTS,
 )
+
+
+SAMPLE_SHA256 = hashlib.sha256(b"fake-installer-binary-payload").hexdigest()
+
 
 def test_parse_version():
     assert parse_version("1.8") == (1, 8)
@@ -15,12 +30,14 @@ def test_parse_version():
     assert parse_version("v2.0-beta") == (2, 0)
     assert parse_version("invalid") == (0,)
 
+
 def test_is_newer_version():
     assert is_newer_version("1.9", "1.8") is True
     assert is_newer_version("1.8.1", "1.8") is True
     assert is_newer_version("2.0.0", "1.8") is True
     assert is_newer_version("1.8", "1.8") is False
     assert is_newer_version("1.7", "1.8") is False
+
 
 @patch("src.updater.urlopen")
 def test_check_for_updates_available(mock_urlopen):
@@ -33,12 +50,12 @@ def test_check_for_updates_available(mock_urlopen):
         "assets": [
             {
                 "name": "EgyptianPharmaOptimizer_Setup_v1.9.exe",
-                "browser_download_url": "https://github.com/.../Setup_v1.9.exe",
+                "browser_download_url": "https://github.com/omarEldestawi/Inventory-search/releases/download/v1.9/EgyptianPharmaOptimizer_Setup_v1.9.exe",
                 "size": 140000000,
+                "digest": f"sha256:{SAMPLE_SHA256}",
             }
-        ]
+        ],
     }
-    import json
     mock_resp.read.return_value = json.dumps(mock_data).encode("utf-8")
     mock_resp.__enter__.return_value = mock_resp
     mock_urlopen.return_value = mock_resp
@@ -47,7 +64,9 @@ def test_check_for_updates_available(mock_urlopen):
     assert res.has_update is True
     assert res.latest_version == "1.9"
     assert "Setup_v1.9.exe" in res.download_url
+    assert res.expected_sha256 == SAMPLE_SHA256
     assert res.error is None
+
 
 @patch("src.updater.urlopen")
 def test_check_for_updates_same_version(mock_urlopen):
@@ -60,12 +79,12 @@ def test_check_for_updates_same_version(mock_urlopen):
         "assets": [
             {
                 "name": "EgyptianPharmaOptimizer_Setup_v1.9.exe",
-                "browser_download_url": "https://github.com/.../Setup_v1.9.exe",
+                "browser_download_url": "https://github.com/omarEldestawi/Inventory-search/releases/download/v1.9/EgyptianPharmaOptimizer_Setup_v1.9.exe",
                 "size": 140000000,
+                "digest": f"sha256:{SAMPLE_SHA256}",
             }
-        ]
+        ],
     }
-    import json
     mock_resp.read.return_value = json.dumps(mock_data).encode("utf-8")
     mock_resp.__enter__.return_value = mock_resp
     mock_urlopen.return_value = mock_resp
@@ -73,3 +92,150 @@ def test_check_for_updates_same_version(mock_urlopen):
     res = check_for_updates("1.9")
     assert res.has_update is False
     assert res.latest_version == "1.9"
+
+
+@patch("src.updater.urlopen")
+def test_env_api_url_override_is_ignored(mock_urlopen, monkeypatch):
+    monkeypatch.setenv("EPO_UPDATE_API_URL", "http://evil.example.com/fake.json")
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.read.return_value = json.dumps({
+        "tag_name": "v2.0",
+        "assets": [{
+            "name": "EgyptianPharmaOptimizer_Setup_v2.0.exe",
+            "browser_download_url": "https://github.com/omarEldestawi/Inventory-search/releases/download/v2.0/EgyptianPharmaOptimizer_Setup_v2.0.exe",
+            "size": 1024,
+            "digest": f"sha256:{SAMPLE_SHA256}",
+        }],
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+    mock_urlopen.return_value = mock_resp
+
+    res = check_for_updates("1.8")
+    assert res.error is None
+    called_req = mock_urlopen.call_args[0][0]
+    assert called_req.full_url == API_URL
+
+
+@patch("src.updater.urlopen")
+def test_untrusted_download_host_rejected(mock_urlopen):
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.read.return_value = json.dumps({
+        "tag_name": "v2.0",
+        "assets": [{
+            "name": "EgyptianPharmaOptimizer_Setup_v2.0.exe",
+            "browser_download_url": "https://evil.example.com/Setup_v2.0.exe",
+            "size": 1024,
+            "digest": f"sha256:{SAMPLE_SHA256}",
+        }],
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+    mock_urlopen.return_value = mock_resp
+
+    res = check_for_updates("1.8")
+    assert res.has_update is False
+    assert res.error is not None
+    assert "Untrusted" in res.error
+
+
+@pytest.mark.parametrize("bad_tag", [
+    "v1.0 & calc.exe",
+    "..\\..\\evil",
+    '1.0" /c whoami',
+    "v1.0/../../x",
+    "",
+])
+def test_unsafe_version_tags_rejected(bad_tag):
+    with pytest.raises(ValueError):
+        _sanitize_version(bad_tag)
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://github.com/omarEldestawi/Inventory-search/releases/download/v1.0/setup.exe",
+    "file:///C:/Windows/System32/calc.exe",
+    "https://evil.com/setup.exe",
+    "https://github.com.evil.com/setup.exe",
+    "https://user:pass@github.com/setup.exe",
+])
+def test_validate_https_url_rejects_untrusted(bad_url):
+    with pytest.raises(ValueError):
+        _validate_https_url(bad_url, ALLOWED_DOWNLOAD_HOSTS)
+
+
+@patch("src.updater.urlopen")
+def test_download_installer_verifies_sha256_and_uses_isolated_dir(mock_urlopen):
+    payload = b"fake-installer-binary-payload"
+    expected = hashlib.sha256(payload).hexdigest()
+
+    mock_resp = MagicMock()
+    mock_resp.headers = {"content-length": str(len(payload))}
+    stream = io.BytesIO(payload)
+    mock_resp.read.side_effect = stream.read
+    mock_resp.__enter__.return_value = mock_resp
+    mock_urlopen.return_value = mock_resp
+
+    path = download_installer(
+        "https://github.com/omarEldestawi/Inventory-search/releases/download/v2.0/EgyptianPharmaOptimizer_Setup_v2.0.exe",
+        "2.0",
+        expected_sha256=expected,
+    )
+    try:
+        assert os.path.isfile(path)
+        assert os.path.basename(os.path.dirname(path)).startswith("epo_update_")
+        assert os.path.basename(path) == "EgyptianPharmaOptimizer_Setup_v2.0.exe"
+    finally:
+        import shutil
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+@patch("src.updater.urlopen")
+def test_download_installer_deletes_file_on_sha256_mismatch(mock_urlopen):
+    payload = b"tampered-installer-payload"
+    wrong_sha = hashlib.sha256(b"expected-clean-payload").hexdigest()
+
+    mock_resp = MagicMock()
+    mock_resp.headers = {"content-length": str(len(payload))}
+    stream = io.BytesIO(payload)
+    mock_resp.read.side_effect = stream.read
+    mock_resp.__enter__.return_value = mock_resp
+    mock_urlopen.return_value = mock_resp
+
+    with pytest.raises(RuntimeError, match="integrity verification failed"):
+        download_installer(
+            "https://github.com/omarEldestawi/Inventory-search/releases/download/v2.0/EgyptianPharmaOptimizer_Setup_v2.0.exe",
+            "2.0",
+            expected_sha256=wrong_sha,
+        )
+
+
+def test_apply_update_rechecks_sha256_before_launch(tmp_path):
+    installer = tmp_path / "EgyptianPharmaOptimizer_Setup_v2.0.exe"
+    installer.write_bytes(b"original-content")
+    expected = hashlib.sha256(b"original-content").hexdigest()
+
+    # Simulate TOCTOU tampering after download
+    installer.write_bytes(b"tampered-after-download")
+
+    with patch("src.updater.subprocess.Popen") as mock_popen, patch("src.updater.os._exit") as mock_exit:
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch at launch time"):
+            apply_update_and_restart(str(installer), expected_sha256=expected)
+        mock_popen.assert_not_called()
+        mock_exit.assert_not_called()
+
+
+def test_apply_update_launches_directly_without_batch_or_shell(tmp_path):
+    installer = tmp_path / "EgyptianPharmaOptimizer_Setup_v2.0.exe"
+    installer.write_bytes(b"verified-installer")
+    expected = hashlib.sha256(b"verified-installer").hexdigest()
+
+    with patch("src.updater.subprocess.Popen") as mock_popen, patch("src.updater.os._exit") as mock_exit:
+        apply_update_and_restart(str(installer), expected_sha256=expected)
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args[0][0]
+        kwargs = mock_popen.call_args[1]
+        assert cmd[0] == os.path.realpath(str(installer))
+        assert "/SILENT" in cmd
+        assert kwargs.get("shell") is False
+        assert "cmd.exe" not in str(cmd[0]).lower()
+        mock_exit.assert_called_once_with(0)

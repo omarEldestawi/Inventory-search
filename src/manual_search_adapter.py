@@ -12,8 +12,9 @@ import re
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 import pandas as pd
+from rapidfuzz import fuzz
 
 try:
     from .allocator import MedicineAllocator
@@ -29,6 +30,28 @@ except ImportError:
     from average_discounts import load_average_discounts_file, resolve_default_avg_discounts_path
 
 logger = logging.getLogger("ManualSearchAdapter")
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_SEARCH_SEP_RE = re.compile(r"[^\w\u0600-\u06FF]+")
+_ARABIC_NORM_TABLE = str.maketrans({
+    "أ": "ا",
+    "إ": "ا",
+    "آ": "ا",
+    "ٱ": "ا",
+    "ة": "ه",
+    "ى": "ي",
+    "ؤ": "و",
+    "ئ": "ي",
+})
+
+
+def _normalize_search_text(text: str) -> str:
+    """Normalizes Arabic/English text for fast, forgiving interactive prefix & substring search."""
+    if not text:
+        return ""
+    s = _ARABIC_DIACRITICS_RE.sub("", str(text)).translate(_ARABIC_NORM_TABLE).lower()
+    s = _SEARCH_SEP_RE.sub(" ", s).strip()
+    return s
 
 
 @dataclass
@@ -74,6 +97,7 @@ class ManualSearchAdapter:
         self.warehouses: List[str] = []
         self.catalog_errors: List[str] = []
         self._allocator: Optional[MedicineAllocator] = None
+        self._search_index: List[Tuple[Any, str, List[str], float]] = []
         self._build_index()
 
     def _build_index(self) -> None:
@@ -168,6 +192,102 @@ class ManualSearchAdapter:
             )
             self.warehouses = sorted(list(consolidated['warehouse_name'].dropna().unique())) if not consolidated.empty else []
 
+            # Build lightweight normalized search index for instant 2+ letter interactive search
+            self._search_index = []
+            if self._allocator is not None and hasattr(self._allocator, "valid_inv") and not self._allocator.valid_inv.empty:
+                for row_idx, row in self._allocator.valid_inv.iterrows():
+                    raw_name = str(row.get("item_name", "") or "")
+                    norm_name = _normalize_search_text(raw_name)
+                    if not norm_name:
+                        continue
+                    tokens = norm_name.split()
+                    try:
+                        disc = float(row.get("discount_rate", 0.0) or 0.0)
+                    except (ValueError, TypeError):
+                        disc = 0.0
+                    self._search_index.append((row_idx, norm_name, tokens, disc))
+
+    def _interactive_search_indices(self, clean_q: str, exclude_indices: set) -> List[Any]:
+        """
+        Matches catalog items interactively starting from 2 letters:
+          Tier 1 (100): Full normalized name starts with query
+          Tier 2 (90):  Every query token is a prefix of a word in the item name
+          Tier 3 (80):  Every query token appears as a substring in the item name
+          Tier 4 (60+): Fuzzy token match for typos (queries >= 3 chars when direct hits < 30)
+        """
+        norm_q = _normalize_search_text(clean_q)
+        compact_q = norm_q.replace(" ", "")
+        if len(compact_q) < 2:
+            return []
+
+        q_tokens = norm_q.split()
+        scored: List[Tuple[int, int, int, float, Any]] = []
+        fuzzy_candidates: List[Tuple[Any, str, List[str], float]] = []
+
+        for row_idx, norm_name, tokens, disc in self._search_index:
+            if row_idx in exclude_indices:
+                continue
+
+            # Tier 1: Exact prefix of full normalized name
+            if norm_name.startswith(norm_q):
+                scored.append((-100, 0, len(norm_name), -disc, row_idx))
+                continue
+
+            # Tier 2: Every query token matches the start of at least one word
+            if all(any(tok.startswith(qt) for tok in tokens) for qt in q_tokens):
+                first_pos = norm_name.find(q_tokens[0])
+                scored.append((-90, first_pos if first_pos >= 0 else 999, len(norm_name), -disc, row_idx))
+                continue
+
+            # Tier 3: Every query token appears anywhere as a substring
+            if all(qt in norm_name for qt in q_tokens):
+                first_pos = norm_name.find(q_tokens[0])
+                scored.append((-80, first_pos if first_pos >= 0 else 999, len(norm_name), -disc, row_idx))
+                continue
+
+            # Collect for optional fuzzy typo pass (only for >= 3-char queries)
+            if len(compact_q) >= 3:
+                fuzzy_candidates.append((row_idx, norm_name, tokens, disc))
+
+        # Tier 4: Fuzzy typo fallback when direct prefix/substring matches are scarce
+        if len(compact_q) >= 3 and len(scored) < 30 and fuzzy_candidates:
+            min_fuzzy = 84 if len(compact_q) >= 4 else 88
+            first_char = q_tokens[0][0]
+            for row_idx, norm_name, tokens, disc in fuzzy_candidates:
+                # Require first-character match on at least one token for speed & precision
+                if not any(tok and tok[0] == first_char for tok in tokens):
+                    continue
+                if len(q_tokens) == 1:
+                    qt = q_tokens[0]
+                    best_tok_score = max(
+                        (
+                            fuzz.ratio(qt, tok[:max(len(qt), len(tok))])
+                            if abs(len(tok) - len(qt)) <= 3
+                            else fuzz.ratio(qt, tok[:len(qt) + 1])
+                            for tok in tokens
+                            if tok and tok[0] == first_char
+                        ),
+                        default=0,
+                    )
+                    if best_tok_score >= min_fuzzy:
+                        scored.append((-int(best_tok_score * 0.75), 0, len(norm_name), -disc, row_idx))
+                else:
+                    # Multi-token query: every token must closely match some word in the item
+                    all_close = True
+                    total_s = 0.0
+                    for qt in q_tokens:
+                        best_t = max((fuzz.ratio(qt, tok) for tok in tokens), default=0.0)
+                        if best_t < min_fuzzy:
+                            all_close = False
+                            break
+                        total_s += best_t
+                    if all_close:
+                        avg_s = total_s / len(q_tokens)
+                        scored.append((-int(avg_s * 0.75), 0, len(norm_name), -disc, row_idx))
+
+        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        return [item[4] for item in scored]
+
     def search(
         self,
         query: str,
@@ -193,12 +313,23 @@ class ManualSearchAdapter:
                     catalog_errors=list(self.catalog_errors),
                 )
 
-            # Blank query browsing vs. safe matching
+            # Blank query browsing vs. 2+ letter interactive + safe matching
             if not clean_q:
                 pool = self._allocator.valid_inv.copy()
                 ref_benchmark = None
+            elif len(_normalize_search_text(clean_q).replace(" ", "")) < 2:
+                # Start matching strictly from 2 letters
+                pool = self._allocator.valid_inv.iloc[0:0]
+                ref_benchmark = None
             else:
-                pool = self._allocator._find_safe_candidates(clean_q)
+                safe_pool = self._allocator._find_safe_candidates(clean_q)
+                safe_idx_set = set(safe_pool.index.tolist()) if not safe_pool.empty else set()
+                extra_idxs = self._interactive_search_indices(clean_q, exclude_indices=safe_idx_set)
+                if extra_idxs:
+                    extra_pool = self._allocator.valid_inv.loc[extra_idxs]
+                    pool = pd.concat([safe_pool, extra_pool]) if not safe_pool.empty else extra_pool
+                else:
+                    pool = safe_pool
                 ref_rate = self._allocator._lookup_ref_discount(clean_q)
                 if ref_rate is not None and ref_rate > 0.0:
                     ref_benchmark = {
