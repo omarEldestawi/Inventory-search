@@ -269,6 +269,14 @@ def test_headerless_csv_and_unreadable_file_fail_with_a_reason(tmp_path):
     assert "Could not open this Excel file" in inspect_catalog(str(bad), refresh=True).diagnostics.errors[0]
 
 
+def test_semicolon_csv_loads(tmp_path):
+    path = tmp_path / "مخزن.csv"
+    path.write_text("الصنف;السعر;الخصم\nبانادول اقراص;50,5;24\nلانتوس اقلام;1244;10\n", encoding="utf-8-sig")
+    df = inspect_catalog(str(path), refresh=True).dataframe
+    assert df["discount_rate"].tolist() == [0.24, 0.10]
+    assert df["base_price"].tolist() == [50.5, 1244]
+
+
 def test_list_without_discounts_stays_viewable_but_warns(tmp_path):
     path = str(tmp_path / "مخزن.xlsx")
     _write_xlsx_rows(path, [HEADER] + [[name, price, None] for name, price, _ in ITEMS])
@@ -305,7 +313,10 @@ def test_gui_shows_one_warning_for_a_batch(monkeypatch):
     assert "c.pdf" not in shown[0] and "removed.csv" not in shown[0]
 
 
-@pytest.mark.parametrize("discounts, expected", [([24, 1], [0.24, 0.01]), ([0.24, 1], [0.24, None])])
+@pytest.mark.parametrize("discounts, expected", [
+    ([24, 1], [0.24, 0.01]), ([0.24, 1], [0.24, None]), ([0.24, "1.00"], [0.24, None]), ([0.24, "١"], [0.24, None]),
+    (["٠٫٢٤", "١"], [0.24, None]), ([24, "١"], [0.24, 0.01]),
+])
 def test_discount_of_one_depends_on_the_column_format(tmp_path, discounts, expected):
     path = str(tmp_path / "list.xlsx")
     _write_xlsx_rows(path, [["الصنف", "السعر", "الخصم"], ["بانادول اقراص", 50, discounts[0]], ["لانتوس اقلام", 1244, discounts[1]]])

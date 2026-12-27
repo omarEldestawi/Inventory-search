@@ -14,9 +14,15 @@ import pandas as pd
 import numpy as np
 
 try:
-    from .catalog_text import has_forward_pharma_word, is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text
+    from .catalog_text import (
+        count_pharma_cells, has_forward_pharma_word, is_name_column_reversed, normalize_number_marks,
+        parse_catalog_discount, unreverse_catalog_text, unreverse_mixed_name,
+    )
 except ImportError:
-    from catalog_text import has_forward_pharma_word, is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text
+    from catalog_text import (
+        count_pharma_cells, has_forward_pharma_word, is_name_column_reversed, normalize_number_marks,
+        parse_catalog_discount, unreverse_catalog_text, unreverse_mixed_name,
+    )
 
 try:
     from .normalizer import (
@@ -405,7 +411,7 @@ def fix_arabic_bidi_if_needed(text: str, force_reverse: Optional[bool] = None) -
     return unreverse_catalog_text(text, force_reverse=force_reverse).strip()
 
 
-ALL_EASTERN_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+ALL_EASTERN_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٪', '01234567890123456789%')
 
 
 def is_explicit_zero_discount(val: Any) -> bool:
@@ -500,7 +506,7 @@ class PDFCatalogParser:
         """Extracts raw positive float from cell/token string without clamping at 85%."""
         if val is None:
             return 0.0
-        s = str(val).strip().replace(',', '.').replace('٫', '.').translate(ALL_EASTERN_DIGITS)
+        s = normalize_number_marks(str(val).strip()).translate(ALL_EASTERN_DIGITS)
         m = re.search(r'[-+]?\d*\.?\d+', s)
         if not m:
             return 0.0
@@ -1547,9 +1553,12 @@ class PDFCatalogParser:
 
     @staticmethod
     def _is_letterhead_table(table_data: list) -> bool:
-        """True for a company name/address/date box: no column heading and no cell that is just a number."""
+        """
+        True for a company name/address/date box: no column heading, no cell that is just a number,
+        and no run of medicine names (a product table that lost its numbers must still be reported).
+        """
         cells = [str(c).strip() for row in table_data or [] for c in row if c and str(c).strip()]
-        return bool(cells) and not any(
+        return bool(cells) and count_pharma_cells(cells) < 2 and not any(
             is_genuine_header_cell(c) or re.fullmatch(r"\d+(?:[.,٫]\d+)?\s*%?", c.translate(ALL_EASTERN_DIGITS))
             for c in cells
         )
@@ -1653,7 +1662,7 @@ class PDFCatalogParser:
                         latin_chars = len(re.findall(r'[a-zA-Z]', raw_name))
                         arabic_chars = len(re.findall(r'[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]', raw_name))
                         if latin_chars > arabic_chars:
-                            item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=False)
+                            item_name = fix_arabic_bidi_if_needed(unreverse_mixed_name(raw_name), force_reverse=False)
                         else:
                             item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=True)
                         norm_name = normalize_arabic_text(item_name)
@@ -1718,7 +1727,7 @@ class PDFCatalogParser:
                         latin_chars = len(re.findall(r'[a-zA-Z]', raw_name))
                         arabic_chars = len(re.findall(r'[\u0600-\u06ff]', raw_name))
                         if latin_chars > arabic_chars:
-                            item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=False)
+                            item_name = fix_arabic_bidi_if_needed(unreverse_mixed_name(raw_name), force_reverse=False)
                         elif is_arabic_text_reversed(raw_name):
                             item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=True)
                         else:
@@ -1810,7 +1819,7 @@ class PDFCatalogParser:
                     latin_chars = len(re.findall(r'[a-zA-Z]', decoded_name))
                     arabic_chars = len(re.findall(r'[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufeff]', decoded_name))
                     if latin_chars > arabic_chars:
-                        item_name = fix_arabic_bidi_if_needed(decoded_name, force_reverse=False)
+                        item_name = fix_arabic_bidi_if_needed(unreverse_mixed_name(decoded_name), force_reverse=False)
                     elif is_arabic_text_reversed(decoded_name):
                         item_name = fix_arabic_bidi_if_needed(decoded_name, force_reverse=True)
                     else:
@@ -1949,7 +1958,7 @@ class PDFCatalogParser:
                                 latin_chars = len(re.findall(r'[a-zA-Z]', raw_name))
                                 arabic_chars = len(re.findall(r'[\u0600-\u06ff]', raw_name))
                                 if latin_chars > arabic_chars:
-                                    item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=False)
+                                    item_name = fix_arabic_bidi_if_needed(unreverse_mixed_name(raw_name), force_reverse=False)
                                 elif is_arabic_text_reversed(raw_name) or (is_table_reversed and not any(w in raw_name for w in FORWARD_PHARMA_TOKENS)):
                                     item_name = fix_arabic_bidi_if_needed(raw_name, force_reverse=True)
                                 else:
@@ -2100,7 +2109,9 @@ class PDFCatalogParser:
                     latin_chars = len(re.findall(r'[a-zA-Z]', decoded_sub_name))
                     arabic_chars = len(re.findall(r'[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufeff]', decoded_sub_name))
                     if latin_chars > arabic_chars:
-                        item_name = fix_arabic_bidi_if_needed(decoded_sub_name, force_reverse=False)
+                        item_name = fix_arabic_bidi_if_needed(
+                            unreverse_mixed_name(decoded_sub_name, is_name_col_reversed), force_reverse=False
+                        )
                     elif is_name_col_reversed and not has_forward_pharma_word(decoded_sub_name):
                         item_name = fix_arabic_bidi_if_needed(decoded_sub_name, force_reverse=True)
                     elif is_cell_reversed and not any(w in decoded_sub_name for w in FORWARD_PHARMA_TOKENS):
@@ -2284,7 +2295,7 @@ class PDFCatalogParser:
     def _parse_price(self, val) -> float:
         if val is None:
             return 0.0
-        val_str = str(val).strip().replace(',', '.')
+        val_str = normalize_number_marks(str(val).strip())
         # Translate Eastern Arabic digits
         val_str = val_str.translate(EASTERN_ARABIC_DIGITS)
 
@@ -2334,15 +2345,8 @@ class PDFCatalogParser:
                 if 0.0 < cand_p <= 10000.0:
                     p = cand_p
 
-        # 6. Decouple glued common dosage/pack + price (e.g. 160118 -> 160mg + 118, 30265 -> 30 + 265, 10218 -> 10 + 218)
-        if p > 10000.0:
-            m_dosage = re.match(r'^(?:10|20|25|30|40|42|50|60|100|160|200|400|500)(\d{2,4}(?:\.\d+)?)$', s)
-            if m_dosage:
-                cand_p = float(m_dosage.group(1))
-                if 0.0 < cand_p <= 10000.0:
-                    p = cand_p
-
-        # 7. Strict upper and lower cap (< 10,000 EGP)
+        # 6. Strict upper and lower cap (< 10,000 EGP). A dosage glued to a price (30265) looks the same
+        # as a real price above the cap (10500), so neither is guessed; the row goes to Review.
         if p <= 0.0 or p >= 10000.0:
             return 0.0
 

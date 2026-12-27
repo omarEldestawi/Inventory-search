@@ -14,13 +14,43 @@ except ImportError:
     import normalizer as _norm
 
 _LETTER = r"a-zA-Z\u0600-\u065f\u066e-\u06ef\u06fa-\u06ff\ufb50-\ufdff\ufe70-\ufeff"
-_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫", "01234567890123456789.")
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٪", "01234567890123456789.%")
+_ARABIC = r"\u0621-\u065f\u066e-\u06ef\u06fa-\u06ff\ufb50-\ufdff\ufe70-\ufefc"
 
 
 def has_forward_pharma_word(text: Any) -> bool:
     """True when a whole word (not a fragment of a backwards word) is a known forward term."""
     norm = unicodedata.normalize("NFKC", str(text or "")).replace("ی", "ي").replace("ک", "ك")
     return any(w in _norm.FORWARD_PHARMA_TOKENS for w in re.findall(r"[\u0621-\u064a]+", norm))
+
+
+def normalize_number_marks(text: str) -> str:
+    """Drops thousands separators ("10,500", "١٠٬٥٠٠"), then writes any decimal mark as a point."""
+    text = re.sub(r"(?<![\d.,٫٬])[1-9١-٩۱-۹]\d{0,2}(?:[,٬]\d{3})+(?!\d)", lambda m: re.sub("[,٬]", "", m.group()), text)
+    return text.replace(",", ".").replace("٫", ".")
+
+
+def count_pharma_cells(cells: Iterable[Any]) -> int:
+    """Counts cells holding a dosage-form or medicine word, read in either direction."""
+    count = 0
+    for cell in cells:
+        words = re.findall(r"[\u0621-\u064a]+", unicodedata.normalize("NFKC", str(cell or "")))
+        if any(w in _norm.FORWARD_PHARMA_TOKENS or w in _norm.REVERSED_PHARMA_TOKENS for w in words):
+            count += 1
+    return count
+
+
+def unreverse_mixed_name(text: str, column_reversed: bool = False) -> str:
+    """
+    Flips backwards Arabic words in a mostly Latin name, leaving Latin words and numbers in place.
+    Needs evidence: a known backwards word in the name, or a name column that is stored backwards.
+    """
+    words = re.findall(r"[\u0621-\u064a]+", unicodedata.normalize("NFKC", str(text or "")))
+    if any(w in _norm.FORWARD_PHARMA_TOKENS for w in words):
+        return text
+    if not column_reversed and not any(w in _norm.REVERSED_PHARMA_TOKENS for w in words):
+        return text
+    return re.sub(rf"[{_ARABIC}]+(?:\s+[{_ARABIC}]+)*", lambda m: m.group()[::-1], text)
 
 
 def is_name_column_reversed(names: Iterable[Any]) -> bool:
@@ -37,7 +67,7 @@ def is_name_column_reversed(names: Iterable[Any]) -> bool:
             rev += 1
         elif has_forward_pharma_word(text):
             fwd += 1
-    return rev >= 3 and rev > fwd * 4
+    return (rev >= 2 and fwd == 0) or (rev >= 3 and rev > fwd * 4)
 
 
 def unreverse_catalog_text(text: Any, force_reverse: Optional[bool] = None) -> str:
@@ -61,6 +91,9 @@ def unreverse_catalog_text(text: Any, force_reverse: Optional[bool] = None) -> s
     latin = len(re.findall(r"[a-zA-Z]", spaced))
     arabic = len(re.findall(r"[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufeff]", spaced))
     if latin and (latin >= arabic or latin >= 4):
+        fixed = unreverse_mixed_name(text, column_reversed=bool(force_reverse))
+        if fixed != text:
+            return _norm.unreverse_arabic_text(fixed, force_reverse=False)
         return _norm.unreverse_arabic_text(text, force_reverse=force_reverse)
 
     changed = False

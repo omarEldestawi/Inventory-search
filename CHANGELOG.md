@@ -17,7 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - PDF medicine names and numbers that were stored backwards read correctly, based on the direction of the whole name column.
 - A printed discount of `1` is read as 1%, and Arabic decimals such as `٢٩٫٥` keep their fraction.
 - Company letterhead boxes no longer mark a complete PDF list as partially recovered.
-- Automatic recovery no longer guesses a replacement for a printed price above 10,000; the row stays in Review.
+- A printed price above 10,000 is never replaced with a guessed lower price; the row stays in Review.
+- PDF lists made with Arial, Tahoma, Times or Calibri keep their text; font repair changed healthy fonts before.
+- Backwards Arabic words in mostly English PDF names, and in tables of two or three items, read correctly.
+- In an Excel column of fractions such as `0.24`, a `1.00` or `١` stored as text is left blank instead of read as 1%.
+- The Arabic percent sign (`٪`) is read, and CSV lists separated by semicolons load.
 - Saving a correction with a discount below 1% asks whether a whole percentage was meant.
 
 ## [2.7.2] - 2026-11-14

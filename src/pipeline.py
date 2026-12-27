@@ -612,7 +612,11 @@ def _safe_excel_price(val: Any) -> float:
     if isinstance(val, (int, float)):
         v = float(val)
         return v if v > 0.0 else 0.0
-    s = str(val).strip().translate(_EXCEL_EASTERN_DIGITS).replace(',', '').replace('٫', '.')
+    try:
+        from .catalog_text import normalize_number_marks
+    except ImportError:
+        from catalog_text import normalize_number_marks
+    s = normalize_number_marks(str(val).strip().translate(_EXCEL_EASTERN_DIGITS))
     if not s:
         return 0.0
     m = re.search(r'[-+]?\d+(?:\.\d+)?', s)
@@ -725,7 +729,13 @@ def _parse_single_excel_catalog_sheet(
         from catalog_reader import is_explicit_zero_discount
 
     # Percent-formatted cells arrive as fractions (0.24); there a 1 means 100%, not a printed 1%
-    disc_numbers = pd.to_numeric(data_df.iloc[:, disc_idx], errors='coerce').dropna() if disc_idx is not None else []
+    def _plain_number(val):
+        return str(val).strip().translate(_EXCEL_EASTERN_DIGITS).replace('٫', '.')
+
+    disc_numbers = (
+        pd.to_numeric(data_df.iloc[:, disc_idx].map(_plain_number), errors='coerce').dropna()
+        if disc_idx is not None else []
+    )
     disc_is_fraction = len(disc_numbers) > 0 and max(disc_numbers) <= 1.0 and any(0.0 < v < 1.0 for v in disc_numbers)
 
     def _safe_excel_discount(val):
@@ -734,7 +744,7 @@ def _parse_single_excel_catalog_sheet(
         s = str(val).strip()
         if is_explicit_zero_discount(s):
             return 0.0
-        if disc_is_fraction and s in ("1", "1.0"):
+        if disc_is_fraction and re.fullmatch(r"1(?:\.0*)?", _plain_number(s)):
             return None
         d = parse_catalog_discount(s)
         if d == 0.0 and not is_explicit_zero_discount(s):
@@ -812,9 +822,14 @@ def parse_excel_catalog(file_path: str, warehouse_name: str) -> pd.DataFrame:
             )
     else:
         raw_df = None
+        # Excel saves CSV with semicolons on PCs whose list separator is ";"
+        with open(file_path, 'rb') as csv_file:
+            lines = [ln for ln in csv_file.read(65536).splitlines() if ln.strip()]
+        semicolons = sum(ln.count(b';') >= 2 and ln.count(b';') >= ln.count(b',') for ln in lines)
+        sep = ';' if semicolons > len(lines) / 2 else ','
         for enc in ['utf-8-sig', 'cp1256', 'utf-8', 'latin1']:
             try:
-                raw_df = pd.read_csv(file_path, encoding=enc, header=None)
+                raw_df = pd.read_csv(file_path, encoding=enc, header=None, sep=sep)
                 break
             except Exception:
                 continue

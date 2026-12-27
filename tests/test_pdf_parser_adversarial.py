@@ -177,22 +177,13 @@ class TestParsePriceAdversarial(unittest.TestCase):
             res = self.parser._parse_price(raw)
             self.assertEqual(res, expected, f"Failed on raw={raw}: got {res}, expected {expected}")
 
-    def test_08_glued_strength_and_pack_sizes(self):
-        """Verify glued dosage/pack prefix (10, 20, 25, 30, 40, 50, 60, 100, 160, 200, 400, 500) + price."""
-        cases = {
-            "160118": 118.0,
-            "30265": 265.0,
-            "10218": 218.0,
-            "50025": 25.0,
-            "40012": 12.0,
-            "20045": 45.0,
-            "10050": 50.0,
-            "20265": 265.0,
-            "50150": 150.0,
-        }
-        for raw, expected in cases.items():
+    def test_08_prices_above_cap_are_never_guessed(self):
+        """A dosage glued to a price looks the same as a real price above 10,000, so neither is guessed."""
+        for raw in ("160118", "30265", "10218", "50025", "10500", "20250", "40150", "25120", "10000.01", "١٠٥٠٠", "10,500", "12,250.00", "١٠٬٥٠٠"):
             res = self.parser._parse_price(raw)
-            self.assertEqual(res, expected, f"Failed on raw={raw}: got {res}, expected {expected}")
+            self.assertEqual(res, 0.0, f"Guessed {res} for raw={raw}")
+        for raw, expected in {"1,250.00": 1250.0, "1,250": 1250.0, "136,5": 136.5, "٢٩٫٥": 29.5}.items():
+            self.assertEqual(self.parser._parse_price(raw), expected)
 
     def test_09_extreme_prices_never_accepted(self):
         """Verify prices >= 10,000 are NEVER accepted and return 0.0."""
@@ -216,11 +207,6 @@ class TestParsePriceAdversarial(unittest.TestCase):
         for val in extreme_inputs:
             res = self.parser._parse_price(val)
             self.assertEqual(res, 0.0, f"Extreme price {val} was accepted as {res}! Must be 0.0.")
-
-        # Documented edge case: numbers > 10k with prefix matching rule 6 (e.g. 10000.01 -> 100 + 00.01)
-        # Even when over-matched, the returned price NEVER exceeds 10,000.0.
-        res_edge = self.parser._parse_price("10000.01")
-        self.assertTrue(0.0 <= res_edge < 10000.0, f"Result {res_edge} violated < 10k invariant")
 
 
     def test_10_zero_and_negative_prices_never_accepted(self):

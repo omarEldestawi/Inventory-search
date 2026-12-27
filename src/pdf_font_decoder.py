@@ -165,6 +165,22 @@ def _parse_cmap_format4(subtable: bytes) -> Dict[int, int]:
     return char_to_gid
 
 
+_TU_CHARS = re.compile(r"beginbfchar.*?endbfchar", re.S)
+_TU_RANGES = re.compile(r"beginbfrange.*?endbfrange", re.S)
+_TU_PAIR = re.compile(r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>")
+_TU_TRIPLE = re.compile(r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>")
+
+
+def _tounicode_has_control_target(tu_stream: str) -> bool:
+    """True when a glyph maps TO U+001F. Glyph number 001F as a key is normal in healthy fonts."""
+    if any(int(u, 16) == 0x001F for sec in _TU_CHARS.findall(tu_stream) for _, u in _TU_PAIR.findall(sec)):
+        return True
+    return any(
+        int(u, 16) <= 0x001F <= int(u, 16) + int(hi, 16) - int(lo, 16)
+        for sec in _TU_RANGES.findall(tu_stream) for lo, hi, u in _TU_TRIPLE.findall(sec)
+    )
+
+
 def parse_cmap(cmap_bytes: bytes) -> Dict[Tuple[int, int, int], Dict[int, int]]:
     """Parses TrueType cmap subtables (formats 4 and 6)."""
     if not cmap_bytes or len(cmap_bytes) < 4:
@@ -357,7 +373,7 @@ def inspect_and_repair_pdf_fonts(doc: pymupdf.Document) -> Tuple[pymupdf.Documen
             # Case 1: Type0 Identity-H font with <001F> control characters in /ToUnicode
             # (e.g. العابد نقدي الخميس.pdf where <001F> and several mismatched Arabic presentation
             # forms appear in /ToUnicode while the embedded FontFile2 has a complete Unicode cmap).
-            if fsub == "Type0" and "<001F>" in tu_stream.upper():
+            if fsub == "Type0" and _tounicode_has_control_target(tu_stream):
                 f_diag.has_broken_tounicode = True
                 has_full_cmap = len(local_gid_to_uni) > 500
                 fixed_count = 0
@@ -385,7 +401,17 @@ def inspect_and_repair_pdf_fonts(doc: pymupdf.Document) -> Tuple[pymupdf.Documen
                         unresolved += 1
                     return match.group(0)
 
-                new_tu = re.sub(r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>", _repl_type0, tu_stream)
+                def _repl_range(match: re.Match) -> str:
+                    lo, hi, uni = (int(g, 16) for g in match.groups())
+                    if not uni <= 0x001F <= uni + hi - lo:
+                        return match.group(0)
+                    pairs = (f"<{lo + i:04X}> <{uni + i:04X}>" for i in range(hi - lo + 1))
+                    return "\n".join(
+                        f"{pair[:6]} {_TU_PAIR.sub(_repl_type0, pair)}" for pair in pairs
+                    )
+
+                new_tu = _TU_CHARS.sub(lambda m: _TU_PAIR.sub(_repl_type0, m.group()), tu_stream)
+                new_tu = _TU_RANGES.sub(lambda m: _TU_TRIPLE.sub(_repl_range, m.group()), new_tu)
                 f_diag.unresolved_count = unresolved
                 if fixed_count > 0 and new_tu != tu_stream:
                     doc.update_stream(tu_xref, new_tu.encode("latin1"))

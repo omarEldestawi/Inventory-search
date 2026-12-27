@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 try:
-    from .catalog_text import has_forward_pharma_word, parse_catalog_discount, unreverse_catalog_text
+    from .catalog_text import has_forward_pharma_word, normalize_number_marks, parse_catalog_discount, unreverse_catalog_text, unreverse_mixed_name
 except ImportError:
-    from catalog_text import has_forward_pharma_word, parse_catalog_discount, unreverse_catalog_text
+    from catalog_text import has_forward_pharma_word, normalize_number_marks, parse_catalog_discount, unreverse_catalog_text, unreverse_mixed_name
 
 try:
     from .normalizer import (
@@ -51,7 +51,7 @@ except ImportError:
 
 logger = logging.getLogger("CatalogReader")
 
-ALL_EASTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+ALL_EASTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٪", "01234567890123456789%")
 
 
 def is_genuine_header_cell(val: Any) -> bool:
@@ -221,7 +221,7 @@ def extract_raw_float_value(val: Any) -> float:
     """Extracts raw positive float from cell without clamping."""
     if val is None:
         return 0.0
-    s = str(val).strip().replace(",", ".").replace("٫", ".").translate(ALL_EASTERN_DIGITS)
+    s = normalize_number_marks(str(val).strip()).translate(ALL_EASTERN_DIGITS)
     m = re.search(r"[-+]?\d*\.?\d+", s)
     if not m:
         return 0.0
@@ -1116,8 +1116,10 @@ def extract_item_from_group_row(
 
         # Apply group-level reading direction voting
         if latin_chars > arabic_chars:
-            # Predominantly Latin text: preserve forward order
-            item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
+            # Predominantly Latin text: preserve forward order, except Arabic words stored backwards
+            item_name = unreverse_catalog_text(
+                unreverse_mixed_name(decoded_name, group_direction == "reversed"), force_reverse=False
+            )
         elif has_forward_pharma_word(decoded_name) and not is_arabic_text_reversed(decoded_name):
             # Clearly forward Arabic text: preserve forward order
             item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
@@ -1617,7 +1619,7 @@ def validate_catalog_item(item_data: dict[str, Any]) -> tuple[bool, Optional[str
         else:
             try:
                 if isinstance(raw_discount, str):
-                    s_disc = raw_discount.strip()
+                    s_disc = raw_discount.translate(ALL_EASTERN_DIGITS).replace("٫", ".").strip()
                     if is_explicit_zero_discount(s_disc):
                         discount_val = 0.0
                     else:

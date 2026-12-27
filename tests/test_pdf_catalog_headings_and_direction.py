@@ -13,8 +13,10 @@ from src.catalog_reader import (
     validate_catalog_item,
 )
 from src.catalog_recovery import _read_arabic_digits_by_position, run_automatic_recovery
-from src.catalog_text import is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text
-from src.pdf_font_decoder import reconstruct_rtl_line_from_chars
+from src.catalog_text import (
+    is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text, unreverse_mixed_name,
+)
+from src.pdf_font_decoder import _tounicode_has_control_target, inspect_and_repair_pdf_fonts, reconstruct_rtl_line_from_chars
 from src.pdf_parser import PDFCatalogParser
 
 
@@ -54,14 +56,51 @@ def test_cash_heading_over_large_numbers_is_not_a_discount():
 
 
 @pytest.mark.parametrize("text, expected", [
-    ("1", 0.01), ("١", 0.01), ("1%", 0.01), ("٢٩٫٥", 0.295), ("24", 0.24), ("0.24", 0.24), ("90", 0.0),
+    ("1", 0.01), ("١", 0.01), ("1%", 0.01), ("٢٩٫٥", 0.295), ("24", 0.24), ("0.24", 0.24), ("90", 0.0), ("١٪", 0.01), ("٢٤٪", 0.24),
 ])
 def test_printed_discounts(text, expected):
     assert parse_catalog_discount(text) == expected
 
 
-def test_one_percent_discount_is_valid():
-    assert validate_catalog_item({"item_name": "لانتوس", "base_price": 1244, "discount_rate": "1"})[0]
+@pytest.mark.parametrize("discount", ["1", "١٪", "٢٩٫٥", "٢٩٫٥٪", "٠٪"])
+def test_printed_discount_is_valid(discount):
+    assert validate_catalog_item({"item_name": "لانتوس", "base_price": 1244, "discount_rate": discount})[0]
+
+
+def test_small_reversed_table_and_mixed_names():
+    assert is_name_column_reversed(["صارقا مجم 5 روتا", "لوبما 10 نيفور", "راتسلوس سوتنلا"])
+    assert not is_name_column_reversed(["صارقا مجم 5 روتا", "لوبما 10 نيفور", "اكتوس قرص"])
+    assert unreverse_mixed_name("Otrivin 0.1% فنا طقن") == "Otrivin 0.1% نقط انف"
+    assert unreverse_mixed_name("Otrivin 0.1% نقط انف", True) == "Otrivin 0.1% نقط انف"
+    assert unreverse_mixed_name("Augmentin نيتنمجوا") == "Augmentin نيتنمجوا"
+    assert unreverse_mixed_name("Augmentin نيتنمجوا", True) == "Augmentin اوجمنتين"
+    assert unreverse_catalog_text("نيتنمجوا صارقا Augmentin 1 g") == "اقراص اوجمنتين Augmentin 1 g"
+
+
+def test_font_repair_needs_a_glyph_mapped_to_a_control_character():
+    chars, ranges = "1 beginbfchar\n{}\nendbfchar", "1 beginbfrange\n{}\nendbfrange"
+    assert not _tounicode_has_control_target(chars.format("<001E> <0020>\n<001F> <0633>"))
+    assert not _tounicode_has_control_target(ranges.format("<001F> <0061> <003C>\n<001D> <001F> <00C8>"))
+    assert _tounicode_has_control_target(chars.format("<0123> <001F>"))
+    assert _tounicode_has_control_target(ranges.format("<0123> <0125> <001E>"))
+
+
+@pytest.mark.parametrize("font", ["arial.ttf", "tahoma.ttf", "times.ttf", "calibri.ttf"])
+def test_font_repair_leaves_healthy_fonts_alone(font):
+    import os
+    import pymupdf
+    fonts = r"C:\Windows\Fonts"
+    if not os.path.exists(os.path.join(fonts, font)):
+        pytest.skip("font not installed")
+    doc = pymupdf.open()
+    doc.new_page().insert_htmlbox(
+        (40, 40, 400, 100), "<div dir=rtl>فلوموكس 500 مجم</div>",
+        css=f"@font-face{{font-family:ar;src:url({font});}} body{{font-family:ar;}}", archive=pymupdf.Archive(fonts),
+    )
+    doc = pymupdf.open(stream=doc.tobytes(), filetype="pdf")
+    before = doc[0].get_text()
+    repaired, _ = inspect_and_repair_pdf_fonts(doc)
+    assert repaired[0].get_text() == before
 
 
 def test_name_column_direction_reaches_names_without_known_words():
@@ -111,6 +150,8 @@ def test_letterhead_box_is_not_a_product_table():
         ["", None, "شركة نيو كيان"], [None, "١٨ ش الدكتور - ٠١٠١٨٣٦٦٨٦٤", None], ["12/09/2026 06:49:40 م", None, None],
     ])
     assert not PDFCatalogParser._is_letterhead_table([["24", "60", "ابيسيفين"]])
+    assert not PDFCatalogParser._is_letterhead_table([["بروفين 400 مجم اقراص", ""], ["كونكور 5 مجم اقراص", ""]])
+    assert not PDFCatalogParser._is_letterhead_table([["صارقا مجم 400 نيفورب", ""], ["صارقا مجم 5 روكنوك", ""]])
     assert not PDFCatalogParser._is_letterhead_table([["الخصم", "السعر", "الصنف"]])
 
 
