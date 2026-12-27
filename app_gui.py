@@ -2423,7 +2423,7 @@ class PharmaProcurementApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("نظام المشتريات الصيدلانية v2.7.4 / Egyptian Pharma Procurement Optimizer v2.7.4")
+        self.title("نظام المشتريات الصيدلانية v2.7.5 / Egyptian Pharma Procurement Optimizer v2.7.5")
         self.geometry("1200x780")
         self.minsize(980, 660)
 
@@ -2471,7 +2471,7 @@ class PharmaProcurementApp(ctk.CTk):
         self._pending_catalog_review: Optional[str] = None
 
         # Auto-Update Manager (Silent WiFi Background Checking & Downloading)
-        self.app_version = "2.7.4"
+        self.app_version = "2.7.5"
         self.updater = AutoUpdateManager(current_version=self.app_version)
 
         # Update initial validation and state
@@ -2642,7 +2642,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         app_info_label = ctk.CTkLabel(
             self.sidebar_frame,
-            text="v2.7.4 Windows 11 Edition • Engine Ready",
+            text="v2.7.5 Windows 11 Edition • Engine Ready",
             font=get_font(9),
             text_color=("gray50", "gray50"),
             anchor="center"
@@ -2727,7 +2727,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         self.top_update_btn = ctk.CTkButton(
             self.toolbar_frame,
-            text="🔄 التحديثات / Updates (v2.7.4)",
+            text="🔄 التحديثات / Updates (v2.7.5)",
             font=get_font(11, "bold"),
             width=165,
             fg_color=("gray75", "gray25"),
@@ -3260,6 +3260,24 @@ class PharmaProcurementApp(ctk.CTk):
             button.destroy()
             del card._review_btn
 
+    def _queue_excel_catalog_warning(self, path: str, reason: str):
+        """Collects Excel/CSV lists with no usable items, so one message covers a batch of files."""
+        if not path.lower().endswith((".xlsx", ".xls", ".csv")):
+            return
+        pending = self.__dict__.setdefault("_excel_catalog_warnings", {})
+        if not pending:
+            self.after(400, self._show_excel_catalog_warnings)
+        pending[path] = reason
+
+    def _show_excel_catalog_warnings(self):
+        pending = self.__dict__.pop("_excel_catalog_warnings", {})
+        active = {f.path for f in self.file_model.files if f.category == "Catalog"}
+        lines = [f"📄 {os.path.basename(path)}\n{reason}" for path, reason in pending.items() if path in active]
+        if lines:
+            messagebox.showwarning(
+                "كتالوج بدون أصناف صالحة / Price list with no usable items", "\n\n".join(lines)
+            )
+
     def _poll_ocr_queue(self):
         """Polls OCR and inspection queue without freezing GUI."""
         try:
@@ -3296,6 +3314,10 @@ class PharmaProcurementApp(ctk.CTk):
                         item.item_count = 0
                         item.diagnostic_status = "failed"
                         item.diagnostic_summary = error
+                        if path.lower().endswith((".xlsx", ".xls", ".csv")):
+                            self._queue_excel_catalog_warning(
+                                path, "; ".join(result.diagnostics.errors) if result and result.diagnostics.errors else error
+                            )
                         self._waiting_for_inspection = False
                         self.status_label.configure(text=f"Catalog inspection failed / فشل فحص الكتالوج: {error}")
                         self._update_ui_state()
@@ -3309,6 +3331,8 @@ class PharmaProcurementApp(ctk.CTk):
                         item.item_count = len(result.dataframe)
                         item.diagnostic_status = result.status
                         item.diagnostic_summary = result.diagnostics.summary()
+                        if result.diagnostics.warnings:
+                            self._queue_excel_catalog_warning(path, "; ".join(result.diagnostics.warnings))
                         if not result.dataframe.empty:
                             global_catalog_cache.set(path, result.to_dataframe())
                         if self._pending_catalog_view == path:
@@ -3713,7 +3737,7 @@ class PharmaProcurementApp(ctk.CTk):
 
         sub_lbl = ctk.CTkLabel(
             header,
-            text="النسخة المثبتة حالياً: v2.7.4 Windows 11 Edition",
+            text="النسخة المثبتة حالياً: v2.7.5 Windows 11 Edition",
             font=get_font(11),
             text_color=("gray40", "gray60"),
             anchor="w"

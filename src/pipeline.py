@@ -431,88 +431,301 @@ def validate_cached_catalog(
     return cached_res
 
 
-def parse_excel_catalog(file_path: str, warehouse_name: str) -> pd.DataFrame:
-    """
-    Extracts catalog items, discounts, and prices from warehouse Excel or CSV files.
-    Standardizes schema to match PDFCatalogParser output:
-    ['warehouse_name', 'item_name', 'normalized_name', 'dosage', 'unit_size', 'base_price', 'discount_rate', 'stock_status']
-    """
-    empty_schema = pd.DataFrame(columns=[
-        'warehouse_name', 'item_name', 'normalized_name', 'dosage',
-        'unit_size', 'base_price', 'discount_rate', 'stock_status'
-    ])
-    
-    if not os.path.isfile(file_path):
-        logger.warning(f"Catalog file not found: {file_path}")
-        return empty_schema
+_EXCEL_CAT_CODE_EXACT = {
+    'م', 'م.', '#', 'no', 'no.', 'id', 'sn', 'seq',
+    'كود', 'الكود', 'code', 'barcode', 'باركود', 'مسلسل',
+}
+_EXCEL_CAT_CODE_KEYWORDS = [
+    'رقم الصنف', 'كود الصنف', 'item code', 'product code',
+    'كود', 'باركود', 'barcode', 'مسلسل',
+]
+_EXCEL_CAT_EXCLUDE_NAME_KEYWORDS = [
+    'عميل', 'زبون', 'مورد', 'مندوب', 'مخزن', 'فرع',
+    'warehouse', 'customer', 'client', 'vendor', 'supplier', 'branch',
+    'تاريخ', 'date', 'ملاحظات', 'note', 'notes',
+    'سعر', 'price', 'خصم', 'discount', 'كمية', 'كميه', 'qty', 'quantity',
+    'رصيد', 'قيمة', 'value', 'اجمالي', 'إجمالي', 'total',
+]
+_EXCEL_CAT_NAME_EXPLICIT_KEYWORDS = [
+    'إسم الصنف', 'اسم الصنف', 'أسم الصنف',
+    'اسم الدواء', 'إسم الدواء', 'أسم الدواء',
+    'اسم المستحضر', 'إسم المستحضر', 'أسم المستحضر',
+    'اسم المنتج', 'إسم المنتج', 'أسم المنتج',
+    'item name', 'product name', 'medicine name', 'drug name',
+    'material description', 'description', 'البيان', 'الصنف',
+]
+_EXCEL_CAT_NAME_GENERAL_KEYWORDS = [
+    'صنف', 'اسم', 'إسم', 'أسم', 'دواء', 'مستحضر', 'منتج',
+    'item', 'name', 'medicine', 'product', 'drug',
+]
+_EXCEL_CAT_DISC_KEYWORDS = [
+    'خصم اساسى', 'خصم أساسي', 'خصم اساسي', 'خصم خاص',
+    'نسبة الخصم', 'نسبه الخصم', 'الخصم', 'خصم',
+    'جملة', 'جمله', 'discount', 'disc', 'نسبة', 'نسبه', 'rate', '%',
+]
+_EXCEL_CAT_PRICE_PRIMARY_KEYWORDS = [
+    'سعر الجمهور', 'سعر جمهور', 'سعر ج', 'السعر', 'جمهور',
+    'public price', 'public', 'base price', 'price', 'رسمي', 'رسمى',
+]
+_EXCEL_CAT_PRICE_FALLBACK_KEYWORDS = [
+    'سعر', 'cost',
+]
+_EXCEL_CAT_QTY_KEYWORDS = [
+    'الكمية', 'الكميه', 'كمية', 'كميه', 'رصيد', 'الرصيد',
+    'متاح', 'qty', 'quantity', 'stock',
+]
+_EXCEL_EASTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
-    raw_df = None
-    if file_path.lower().endswith(('.xlsx', '.xls')):
-        try:
-            raw_df = pd.read_excel(file_path)
-        except Exception as e:
-            logger.warning(f"Failed to read Excel catalog {file_path}: {e}")
-            return empty_schema
-    else:
-        # Try multiple encodings for CSV
-        for enc in ['utf-8-sig', 'cp1256', 'utf-8', 'latin1']:
-            try:
-                raw_df = pd.read_csv(file_path, encoding=enc)
+
+def _classify_excel_catalog_header_cell(cell_val: Any) -> str:
+    """Classifies a single Excel/CSV catalog header cell into code, name, price, discount, qty, or unknown."""
+    if cell_val is None or pd.isna(cell_val):
+        return "unknown"
+    c_str = re.sub(r'\s+', ' ', str(cell_val).replace('\ufeff', '')).strip().lower()
+    if not c_str or c_str.startswith('unnamed:'):
+        return "unknown"
+
+    # 1. Code/serial columns first so 'رقم الصنف' / 'كود الصنف' never hijack 'name'
+    if c_str in _EXCEL_CAT_CODE_EXACT or any(k in c_str for k in _EXCEL_CAT_CODE_KEYWORDS):
+        return "code"
+
+    # 2. Wholesale price ('سعر الجملة' / 'سعر جملة') is a price, NOT a discount
+    if 'سعر' in c_str and ('جمل' in c_str):
+        return "price_secondary"
+
+    # 3. Discount column (checked before general price so 'خصم اساسى' / 'خصم خاص %' / 'جملة' match cleanly)
+    if any(k in c_str for k in _EXCEL_CAT_DISC_KEYWORDS):
+        return "discount"
+
+    # 4. Price column
+    if any(k in c_str for k in _EXCEL_CAT_PRICE_PRIMARY_KEYWORDS):
+        return "price"
+    if any(k in c_str for k in _EXCEL_CAT_PRICE_FALLBACK_KEYWORDS):
+        return "price_secondary"
+
+    # 5. Stock / quantity column
+    if any(k in c_str for k in _EXCEL_CAT_QTY_KEYWORDS):
+        return "qty"
+
+    # 6. Item name column (excluding metadata/customer/warehouse columns)
+    if not any(k in c_str for k in _EXCEL_CAT_EXCLUDE_NAME_KEYWORDS):
+        if any(k in c_str for k in _EXCEL_CAT_NAME_EXPLICIT_KEYWORDS):
+            return "name_explicit"
+        if any(k in c_str for k in _EXCEL_CAT_NAME_GENERAL_KEYWORDS):
+            return "name"
+
+    return "unknown"
+
+
+def _find_excel_catalog_header_row(raw_df: pd.DataFrame, max_scan: int = 50) -> Optional[int]:
+    """
+    Scans up to max_scan rows of a headerless sheet DataFrame to locate the true
+    catalog table header row (skipping warehouse banners, dates, and blank rows).
+    """
+    if raw_df is None or raw_df.empty:
+        return None
+
+    best_idx: Optional[int] = None
+    best_score = -1
+
+    for r_idx in range(min(max_scan, len(raw_df))):
+        row_vals = raw_df.iloc[r_idx].values
+        non_empty = [v for v in row_vals if pd.notna(v) and str(v).strip() != '']
+        if len(non_empty) < 2:
+            continue
+
+        roles = [_classify_excel_catalog_header_cell(v) for v in row_vals]
+        has_name_explicit = "name_explicit" in roles
+        has_name = has_name_explicit or ("name" in roles)
+        has_price = ("price" in roles) or ("price_secondary" in roles)
+        has_disc = "discount" in roles
+        has_code = "code" in roles
+        has_qty = "qty" in roles
+
+        qualifies = (has_name and (has_price or has_disc)) or (has_price and has_disc and len(non_empty) >= 3)
+        if not qualifies:
+            continue
+
+        score = 0
+        if has_name_explicit:
+            score += 35
+        elif has_name:
+            score += 20
+        if "price" in roles:
+            score += 25
+        elif has_price:
+            score += 15
+        if has_disc:
+            score += 25
+        if has_code:
+            score += 10
+        if has_qty:
+            score += 5
+
+        if score > best_score:
+            best_score = score
+            best_idx = r_idx
+
+    return best_idx
+
+
+def _map_excel_catalog_columns(header_values: list[Any]) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """Maps catalog header cells to positional column indices: (item_idx, disc_idx, price_idx)."""
+    item_idx: Optional[int] = None
+    disc_idx: Optional[int] = None
+    price_idx: Optional[int] = None
+    price_secondary_idx: Optional[int] = None
+
+    roles = [_classify_excel_catalog_header_cell(v) for v in header_values]
+
+    # Prefer explicit item name header first, then general name header
+    for i, role in enumerate(roles):
+        if role == "name_explicit":
+            item_idx = i
+            break
+    if item_idx is None:
+        for i, role in enumerate(roles):
+            if role == "name":
+                item_idx = i
                 break
-            except Exception:
-                continue
-        if raw_df is None:
-            logger.warning(f"Failed to read CSV catalog with standard encodings: {file_path}")
-            return empty_schema
 
-    if raw_df.empty:
-        return empty_schema
+    for i, role in enumerate(roles):
+        if role == "discount" and disc_idx is None:
+            disc_idx = i
+        elif role == "price" and price_idx is None:
+            price_idx = i
+        elif role == "price_secondary" and price_secondary_idx is None:
+            price_secondary_idx = i
 
-    # Column identification keywords
-    item_keywords = ['صنف', 'اسم', 'دواء', 'item', 'name', 'medicine', 'product', 'البيان', 'description']
-    disc_keywords = ['جملة', 'خصم', 'discount', '%', 'نسبة', 'rate', 'disc']
-    price_keywords = ['سعر ج', 'سعر', 'جمهور', 'price', 'رسمي', 'public', 'cost']
+    if price_idx is None:
+        price_idx = price_secondary_idx
 
-    item_col, disc_col, price_col = None, None, None
-    for col in raw_df.columns:
-        c_str = str(col).strip().lower()
-        if any(k in c_str for k in item_keywords) and item_col is None:
-            item_col = col
-        elif any(k in c_str for k in disc_keywords) and disc_col is None:
-            disc_col = col
-        elif any(k in c_str for k in price_keywords) and price_col is None:
-            price_col = col
+    return item_idx, disc_idx, price_idx
 
-    # Fallback to column indices if keywords not found in column headers
-    if item_col is None and len(raw_df.columns) > 0:
-        item_col = raw_df.columns[0]
-    if disc_col is None and len(raw_df.columns) > 1:
-        disc_col = raw_df.columns[1]
+
+def _safe_excel_price(val: Any) -> float:
+    """Parses numeric prices including Eastern Arabic digits, commas, and currency suffixes."""
+    if val is None or pd.isna(val):
+        return 0.0
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return v if v > 0.0 else 0.0
+    s = str(val).strip().translate(_EXCEL_EASTERN_DIGITS).replace(',', '').replace('٫', '.')
+    if not s:
+        return 0.0
+    m = re.search(r'[-+]?\d+(?:\.\d+)?', s)
+    if not m:
+        return 0.0
+    try:
+        v = float(m.group())
+        return v if v > 0.0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+EXCEL_CATALOG_NO_HEADER = (
+    "لا يوجد صف عناوين. أضف صفاً أعلى الأصناف مثل: الصنف | سعر الجمهور | نسبة الخصم / "
+    "No header row found. Add one above the items, for example: الصنف | سعر الجمهور | نسبة الخصم"
+)
+EXCEL_CATALOG_NO_PRICES = (
+    "لم يتم العثور على أسعار صالحة. تأكد من وجود عمود السعر وعنوانه / "
+    "No valid prices found. Check that the price column exists and has a header"
+)
+EXCEL_CATALOG_NO_DISCOUNTS = (
+    "لم يتم العثور على خصومات صالحة، لذلك لن تدخل أصناف هذا الكتالوج في الطلبية / "
+    "No valid discounts found, so this list's items will be left out of orders"
+)
+EXCEL_CATALOG_NO_ITEMS = "لم يتم العثور على أصناف صالحة / No usable items found"
+
+
+class ExcelCatalogHeaderError(ValueError):
+    """A sheet holds data, but no row names its columns."""
+
+
+def excel_catalog_problem(df: pd.DataFrame) -> tuple[Optional[str], Optional[str]]:
+    """
+    Returns (error, warning) for a parsed Excel/CSV catalog. An error means the list cannot be used;
+    a warning means it can be viewed and searched, but procurement will exclude all its items.
+    """
+    if df is None or df.empty:
+        return (df.attrs.get("excel_catalog_error") if df is not None else None) or EXCEL_CATALOG_NO_ITEMS, None
+    prices = pd.to_numeric(df["base_price"], errors="coerce")
+    priced = (prices > 0.0) & (prices <= 10000.0)
+    if not priced.any():
+        return EXCEL_CATALOG_NO_PRICES, None
+    discounts = pd.to_numeric(df["discount_rate"], errors="coerce")
+    if not (priced & (discounts >= 0.0) & (discounts <= 0.85)).any():
+        return None, EXCEL_CATALOG_NO_DISCOUNTS
+    return None, None
+
+
+def _parse_single_excel_catalog_sheet(
+    sheet_raw: pd.DataFrame,
+    clean_warehouse: str,
+) -> Optional[pd.DataFrame]:
+    """Parses a single headerless catalog sheet into the standardized 8-column catalog schema."""
+    if sheet_raw is None or sheet_raw.empty or sheet_raw.shape[1] < 2:
+        return None
+
+    header_row_idx = _find_excel_catalog_header_row(sheet_raw)
+    if header_row_idx is not None:
+        header_vals = list(sheet_raw.iloc[header_row_idx].values)
+        data_df = sheet_raw.iloc[header_row_idx + 1:].reset_index(drop=True)
+    else:
+        # Backward-compatible fallback: treat row 0 as header row, but only if it names a column.
+        # Guessing without any header would swallow the first item and mistake prices for discounts.
+        header_vals = list(sheet_raw.iloc[0].values)
+        if all(idx is None for idx in _map_excel_catalog_columns(header_vals)):
+            raise ExcelCatalogHeaderError(EXCEL_CATALOG_NO_HEADER)
+        data_df = sheet_raw.iloc[1:].reset_index(drop=True)
+
+    if data_df.empty:
+        return None
+
+    item_idx, disc_idx, price_idx = _map_excel_catalog_columns(header_vals)
+
+    # Positional fallback only if keywords were not found
+    if item_idx is None and data_df.shape[1] > 0:
+        item_idx = 0
+    if disc_idx is None and data_df.shape[1] > 1:
+        for cand in range(data_df.shape[1]):
+            if cand != item_idx and cand != price_idx:
+                disc_idx = cand
+                break
+
+    if item_idx is None:
+        return None
 
     # Filter out old-price catalog rows early before standard schema construction
-    raw_df = raw_df[~raw_df[item_col].apply(is_old_price_item)].reset_index(drop=True)
-    if raw_df.empty:
-        return empty_schema
+    data_df = data_df[~data_df.iloc[:, item_idx].apply(is_old_price_item)].reset_index(drop=True)
+    if data_df.empty:
+        return None
 
     clean_df = pd.DataFrame()
-    clean_warehouse = re.sub(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', str(warehouse_name))
-    clean_df['warehouse_name'] = [clean_warehouse] * len(raw_df)
-    clean_df['item_name'] = raw_df[item_col].astype(str).str.replace(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', regex=True).str.strip()
-    clean_df['normalized_name'] = clean_df['item_name'].apply(lambda x: str(x).strip().lower())
-    
-    # Extract dosage and unit size if available
+    clean_df['warehouse_name'] = [clean_warehouse] * len(data_df)
+    clean_df['item_name'] = (
+        data_df.iloc[:, item_idx]
+        .astype(str)
+        .str.replace(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', regex=True)
+        .str.strip()
+    )
+    clean_df['normalized_name'] = clean_df['item_name'].apply(
+        lambda x: normalize_arabic_text(x) or str(x).strip().lower()
+    )
+
     entities = clean_df['item_name'].apply(parse_dosage_and_pack)
     clean_df['dosage'] = [e[0] for e in entities]
     clean_df['unit_size'] = [e[1] for e in entities]
+
+    try:
+        from .catalog_reader import is_explicit_zero_discount
+    except ImportError:
+        from catalog_reader import is_explicit_zero_discount
 
     def _safe_excel_discount(val):
         if pd.isna(val) or val is None or not str(val).strip():
             return None
         s = str(val).strip()
-        try:
-            from .catalog_reader import is_explicit_zero_discount
-        except ImportError:
-            from catalog_reader import is_explicit_zero_discount
         if is_explicit_zero_discount(s):
             return 0.0
         d = parse_discount(s)
@@ -520,16 +733,97 @@ def parse_excel_catalog(file_path: str, warehouse_name: str) -> pd.DataFrame:
             return None
         return d
 
-    clean_df['base_price'] = pd.to_numeric(raw_df[price_col], errors='coerce').fillna(0.0) if price_col else 0.0
-    clean_df['discount_rate'] = raw_df[disc_col].apply(_safe_excel_discount) if disc_col else None
+    clean_df['base_price'] = (
+        data_df.iloc[:, price_idx].apply(_safe_excel_price) if price_idx is not None else 0.0
+    )
+    clean_df['discount_rate'] = (
+        data_df.iloc[:, disc_idx].apply(_safe_excel_discount) if disc_idx is not None else None
+    )
     clean_df['stock_status'] = True
 
     # Filter out empty, header, or noise rows
     clean_df = clean_df[clean_df['item_name'].str.len() > 1]
-    noise_values = {'nan', 'none', '', 'null', 'صنف', 'الصنف', 'اسم الصنف', 'البيان', 'item', 'name'}
+    noise_values = {
+        'nan', 'none', '', 'null', 'ae', 'na', 'n/a',
+        'صنف', 'الصنف', 'اسم الصنف', 'إسم الصنف', 'أسم الصنف',
+        'البيان', 'item', 'name', 'item name', 'product name',
+    }
     clean_df = clean_df[~clean_df['item_name'].str.lower().isin(noise_values)]
-    
+
+    if clean_df.empty:
+        return None
     return clean_df.reset_index(drop=True)
+
+
+def parse_excel_catalog(file_path: str, warehouse_name: str) -> pd.DataFrame:
+    """
+    Extracts catalog items, discounts, and prices from warehouse Excel or CSV files.
+    Supports multi-sheet workbooks, banner/blank leading rows via header-row detection,
+    code-column exclusion, Eastern Arabic numeric prices, and Arabic text normalization.
+    Standardizes schema to match PDFCatalogParser output:
+    ['warehouse_name', 'item_name', 'normalized_name', 'dosage', 'unit_size', 'base_price', 'discount_rate', 'stock_status']
+    """
+    empty_schema = pd.DataFrame(columns=[
+        'warehouse_name', 'item_name', 'normalized_name', 'dosage',
+        'unit_size', 'base_price', 'discount_rate', 'stock_status'
+    ])
+
+    if not os.path.isfile(file_path):
+        logger.warning(f"Catalog file not found: {file_path}")
+        return empty_schema
+
+    clean_warehouse = re.sub(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', str(warehouse_name))
+    parsed_sheets: list[pd.DataFrame] = []
+
+    def _empty(reason: Optional[str] = None) -> pd.DataFrame:
+        if reason:
+            empty_schema.attrs["excel_catalog_error"] = reason
+        return empty_schema
+
+    header_error: Optional[str] = None
+
+    if file_path.lower().endswith(('.xlsx', '.xls')):
+        try:
+            with pd.ExcelFile(file_path) as excel_file:
+                for sname in excel_file.sheet_names:
+                    try:
+                        sheet_raw = pd.read_excel(excel_file, sheet_name=sname, header=None)
+                        parsed = _parse_single_excel_catalog_sheet(sheet_raw, clean_warehouse)
+                        if parsed is not None and not parsed.empty:
+                            parsed_sheets.append(parsed)
+                    except ExcelCatalogHeaderError as sheet_err:
+                        header_error = str(sheet_err)
+                        logger.warning(f"Sheet '{sname}' in catalog '{file_path}' has no header row")
+                    except Exception as sheet_err:
+                        logger.debug(f"Skipping sheet '{sname}' in catalog '{file_path}': {sheet_err}")
+        except Exception as e:
+            logger.warning(f"Failed to read Excel catalog {file_path}: {e}")
+            return _empty(
+                "تعذر فتح ملف الإكسل. افتحه واحفظه بصيغة xlsx ثم أعد المحاولة / "
+                f"Could not open this Excel file. Open it, save it as .xlsx, and try again ({e})"
+            )
+    else:
+        raw_df = None
+        for enc in ['utf-8-sig', 'cp1256', 'utf-8', 'latin1']:
+            try:
+                raw_df = pd.read_csv(file_path, encoding=enc, header=None)
+                break
+            except Exception:
+                continue
+        if raw_df is None:
+            logger.warning(f"Failed to read CSV catalog with standard encodings: {file_path}")
+            return _empty("تعذر قراءة ملف CSV / Could not read this CSV file")
+        try:
+            parsed = _parse_single_excel_catalog_sheet(raw_df, clean_warehouse)
+        except ExcelCatalogHeaderError as sheet_err:
+            header_error, parsed = str(sheet_err), None
+        if parsed is not None and not parsed.empty:
+            parsed_sheets.append(parsed)
+
+    if not parsed_sheets:
+        return _empty(header_error)
+
+    return pd.concat(parsed_sheets, ignore_index=True)
 
 
 def _build_consolidated_inventory(
@@ -692,6 +986,7 @@ def run_procurement_pipeline(
         "total_catalog_items": 0,
         "total_order_items": 0,
         "catalog_diagnostics": {},
+        "catalog_warnings": {},
     }
 
     def _notify(pct: float, msg: str):
@@ -854,6 +1149,13 @@ def run_procurement_pipeline(
                                 "acknowledgment_token": token,
                             },
                         )
+
+            if cat_file.lower().endswith(('.xlsx', '.xls', '.csv')):
+                problem = next((p for p in excel_catalog_problem(df_cat) if p), None)
+                if problem:
+                    diagnostics["catalog_warnings"][norm_cat] = problem
+                    logger.warning(f"Catalog '{base_name}' has no usable items: {problem}")
+                    _notify(pct, f"⚠️ {base_name}: {problem}")
 
             if df_cat is not None and not df_cat.empty:
                 all_catalogs.append(df_cat)

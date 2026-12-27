@@ -1,5 +1,5 @@
 # 🏥 Egyptian Pharma Procurement Optimizer (نظام المشتريات الصيدلانية الأمثل)
-**Version:** 2.7.2 release candidate
+**Version:** 2.7.5
 
 **Platform:** Windows 10 / 11 (64-bit) & Cross-Platform Python  
 

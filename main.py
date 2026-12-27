@@ -25,44 +25,7 @@ from src.allocator import MedicineAllocator
 from src.report_generator import ArabicExcelReportGenerator
 from src.normalizer import parse_discount, normalize_vendor_name
 from src.catalog_diagnostics import CatalogResult
-
-def parse_excel_catalog(file_path: str, warehouse_name: str) -> pd.DataFrame:
-    """Extracts catalog items, discounts, and prices from warehouse Excel/CSV files."""
-    try:
-        raw_df = pd.read_excel(file_path) if file_path.endswith(('.xlsx', '.xls')) else pd.read_csv(file_path)
-    except Exception as e:
-        print(f"(Error reading {os.path.basename(file_path)}: {e})")
-        return pd.DataFrame()
-
-    item_col, disc_col, price_col = None, None, None
-    for col in raw_df.columns:
-        c_str = str(col).strip().lower()
-        if any(k in c_str for k in ['صنف', 'اسم', 'دواء', 'item', 'product', 'البيان']) and item_col is None:
-            item_col = col
-        elif any(k in c_str for k in ['جملة', 'خصم', 'discount', '%', 'نسبة']) and disc_col is None:
-            disc_col = col
-        elif any(k in c_str for k in ['سعر ج', 'سعر', 'جمهور', 'price', 'رسمي']) and price_col is None:
-            price_col = col
-
-    if item_col is None:
-        item_col = raw_df.columns[0]
-    if disc_col is None and len(raw_df.columns) > 1:
-        disc_col = raw_df.columns[1]
-
-    clean_df = pd.DataFrame()
-    clean_df['warehouse_name'] = [warehouse_name] * len(raw_df)
-    clean_df['item_name'] = raw_df[item_col].fillna('').astype(str).str.strip()
-    clean_df['normalized_name'] = clean_df['item_name'].astype(str).str.strip().str.lower()
-    clean_df['dosage'] = ''
-    clean_df['unit_size'] = ''
-    clean_df['base_price'] = pd.to_numeric(raw_df[price_col], errors='coerce').fillna(0.0) if price_col else 0.0
-    clean_df['discount_rate'] = raw_df[disc_col].apply(parse_discount) if disc_col else 0.0
-    clean_df['stock_status'] = True
-
-    # Filter out empty or noise rows
-    clean_df = clean_df[clean_df['item_name'].str.len() > 1]
-    clean_df = clean_df[~clean_df['item_name'].isin(['nan', 'None', '', 'الصنف', 'اسم الصنف'])]
-    return clean_df
+from src.pipeline import parse_excel_catalog
 
 def scan_drive_directory(drive_dir: str):
     """

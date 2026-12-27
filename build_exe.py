@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.4).
+PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.5).
 Bundles CustomTkinter, PyMuPDF, RapidFuzz, SQLite Medication DB, Arabic OCR ONNX models, and assets.
 """
 import argparse
@@ -151,6 +151,7 @@ def build():
         "--hidden-import", "customtkinter",
         "--hidden-import", "PIL._tkinter_finder",
         "--hidden-import", "openpyxl",
+        "--hidden-import", "xlrd",
         "--hidden-import", "pandas",
         "--hidden-import", "fitz",
         "--hidden-import", "pymupdf",
@@ -203,6 +204,9 @@ def build():
     print("Running PyInstaller...")
     subprocess.run(cmd, cwd=ROOT, check=True, timeout=600)
     staged_bundle = staged_dist / APP_NAME
+    for tz_file in staged_bundle.rglob("*"):
+        if tz_file.is_file() and tz_file.name.lower() == "israel" and "tzdata" in (p.lower() for p in tz_file.parts):
+            tz_file.unlink()
     total = verify_bundle(staged_bundle)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
@@ -229,7 +233,7 @@ def main():
     build()
     if args.iscc:
         subprocess.run([str(args.iscc.resolve()), "installer.iss"], cwd=ROOT, check=True, timeout=600)
-        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.4.exe"
+        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.5.exe"
         if installer.stat().st_size > MAX_INSTALLER_BYTES:
             raise ValueError("Installer exceeds 150 MiB")
         digest = _sha256(installer)

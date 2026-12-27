@@ -5,6 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [2.7.5] - 2026-12-27
+
+### Added & Improved
+
+- Excel and CSV price lists load with title or blank rows above the headers, item code columns, stock quantity columns, any column order, several sheets, and Eastern Arabic digits.
+- Old-format `.xls` price lists load (adds the `xlrd` dependency).
+- A list with no header row, no valid prices, or that cannot be opened is reported as failed with a reason, instead of loading with prices of 0.
+- A message names every Excel or CSV list with no usable items, including lists where every discount is missing.
+
 ## [2.7.2] - 2026-11-14
 
 ### Added & Improved

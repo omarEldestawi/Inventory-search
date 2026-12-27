@@ -154,7 +154,12 @@ def classify_files(file_paths: list[str]) -> dict[str, list[str]]:
         'إسم الصنف', 'اسم الصنف', 'الصنف', 'صنف', 'item_name', 'item name', 'اسم_الصنف', 'إسم_الصنف'
     ]
 
-    # Order content markers (explicit quantity columns)
+    # Explicit purchase-order quantity markers (never stock-on-hand columns in warehouse catalogs)
+    explicit_order_qty_tokens = [
+        'الكمية المطلوبة', 'الكميه المطلوبه', 'المطلوب', 'ordered'
+    ]
+
+    # Order content markers (explicit or generic quantity columns)
     order_qty_tokens = [
         'الكمية المطلوبة', 'الكميه المطلوبه', 'الكمية', 'الكميه', 'كمية', 'كميه',
         'المطلوب', 'qty', 'quantity', 'ordered', 'pieces'
@@ -168,10 +173,12 @@ def classify_files(file_paths: list[str]) -> dict[str, list[str]]:
 
     # Catalog pricing and discount column markers
     catalog_price_tokens = [
-        'سعر الجمهور', 'سعر جمهور', 'سعر الصيدلي', 'سعر صيدلي', 'سعر الشراء', 'public price'
+        'سعر الجمهور', 'سعر جمهور', 'سعر الصيدلي', 'سعر صيدلي', 'سعر الشراء',
+        'سعر ج', 'السعر', 'public price'
     ]
     catalog_disc_tokens = [
-        'نسبة الخصم', 'نسبه الخصم', 'الخصم %', 'خصم %', 'بونص', 'bonus', 'disc%'
+        'نسبة الخصم', 'نسبه الخصم', 'الخصم %', 'خصم %', 'بونص', 'bonus', 'disc%',
+        'خصم اساسى', 'خصم أساسي', 'خصم اساسي', 'خصم خاص', 'الخصم', 'جملة', 'جمله'
     ]
 
     for f_path in file_paths:
@@ -285,6 +292,7 @@ def classify_files(file_paths: list[str]) -> dict[str, list[str]]:
         text_lower = text_block.lower()
 
         # Evaluate explicit column intent
+        has_explicit_order_qty = any(token in text_block or token in text_lower for token in explicit_order_qty_tokens)
         has_order_qty = any(token in text_block or token in text_lower for token in order_qty_tokens)
         has_order_intent = any(token in text_block or token in text_lower for token in order_intent_tokens)
         has_avg_disc_col = any(token in text_block or token in text_lower for token in avg_discount_col_tokens)
@@ -293,9 +301,20 @@ def classify_files(file_paths: list[str]) -> dict[str, list[str]]:
         has_catalog_disc = any(token in text_block or token in text_lower for token in catalog_disc_tokens)
 
         # Decision hierarchy:
+        # 0. Catalogs with a stock/quantity column (e.g. 'رقم الصنف, إسم الصنف, الكميه, السعر, خصم اساسى'):
+        #    When BOTH catalog price and catalog discount columns are present without explicit
+        #    order-request markers, treat as a warehouse catalog rather than a purchase order.
+        if (
+            has_catalog_price
+            and has_catalog_disc
+            and not has_explicit_order_qty
+            and not has_order_intent
+            and not has_avg_disc_col
+        ):
+            categorized['catalogs'].append(f_path)
         # 1. Orders: An order contains quantity columns (الكمية المطلوبة).
         #    Real orders take precedence over mentions of 'أرصدة المخازن' in header/title cells.
-        if has_order_qty or (has_order_intent and not has_avg_disc_col):
+        elif has_order_qty or (has_order_intent and not has_avg_disc_col):
             categorized['orders'].append(f_path)
         # 2. Average Discounts: Must contain BOTH reference discount column (خصم مرجح)
         #    AND medication name column, without order quantities or catalog public prices.
@@ -644,6 +663,7 @@ def inspect_catalog(catalog_file: str, refresh: bool = False, include_correction
     fname = os.path.basename(norm)
     w_raw = os.path.splitext(fname)[0]
     parse_err = None
+    parse_warning = None
 
     try:
         if norm.lower().endswith('.pdf'):
@@ -662,12 +682,15 @@ def inspect_catalog(catalog_file: str, refresh: bool = False, include_correction
                       unresolved=[issue.to_dict() for issue in result.review_issues if not issue.resolved] if result else [])
         elif norm.lower().endswith(('.xlsx', '.xls', '.csv')):
             try:
-                from .pipeline import parse_excel_catalog
+                from .pipeline import parse_excel_catalog, excel_catalog_problem
                 from .normalizer import normalize_vendor_name
             except ImportError:
-                from pipeline import parse_excel_catalog
+                from pipeline import parse_excel_catalog, excel_catalog_problem
                 from normalizer import normalize_vendor_name
             df = parse_excel_catalog(norm, normalize_vendor_name(w_raw))
+            parse_err, parse_warning = excel_catalog_problem(df)
+            if parse_err:
+                df = empty_df.copy()
     except Exception as exc:
         parse_err = str(exc)
         logger.debug(f"Catalog inspection failed for {norm}: {exc}")
@@ -702,6 +725,7 @@ def inspect_catalog(catalog_file: str, refresh: bool = False, include_correction
                 unique_records=len(df),
                 duplicate_records=0,
                 errors=[parse_err] if parse_err else [],
+                warnings=[parse_warning] if parse_warning else [],
             )
         else:
             errs = [parse_err] if parse_err else (["No valid catalog items extracted"] if df.empty else [])
