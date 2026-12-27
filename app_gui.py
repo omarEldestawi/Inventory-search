@@ -1656,6 +1656,17 @@ class CatalogReviewWindow(ctk.CTkToplevel):
             messagebox.showwarning("خطأ في التحقق / Validation Error", f"لا يمكن حفظ تصحيح غير صالح:\n{err}")
             return
 
+        rate = candidate.get("discount_rate")
+        if isinstance(rate, float) and 0.0 < rate < 0.01:
+            typed, meant = rate * 100, rate * 10000
+            if meant <= 85 and messagebox.askyesno(
+                "تأكيد الخصم / Check Discount",
+                f"كتبت خصم {typed:g}%. هل تقصد {meant:g}%؟\nنعم: حفظ {meant:g}%  |  لا: حفظ {typed:g}%\n\n"
+                f"You typed a {typed:g}% discount. Did you mean {meant:g}%?\nYes: save {meant:g}%  |  No: save {typed:g}%",
+            ):
+                candidate["discount_rate"] = round(meant / 100, 6)
+                self.disc_var.set(f"{meant:g}")
+
         try:
             if self.selected_issue and (self.selected_issue.is_region_level or (
                 self.selected_issue.identity and self.selected_issue.identity.is_region_issue

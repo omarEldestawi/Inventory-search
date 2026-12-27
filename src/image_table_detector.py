@@ -36,7 +36,7 @@ try:
         is_explicit_zero_discount,
         is_genuine_header_cell,
         normalize_arabic_text,
-        parse_discount,
+        parse_catalog_discount,
         parse_dosage_and_pack,
         validate_catalog_item,
     )
@@ -49,7 +49,7 @@ except ImportError:
         is_explicit_zero_discount,
         is_genuine_header_cell,
         normalize_arabic_text,
-        parse_discount,
+        parse_catalog_discount,
         parse_dosage_and_pack,
         validate_catalog_item,
     )
@@ -529,7 +529,7 @@ class ImageTableDetector:
                     .replace("O", "0")
                     .replace("o", "0")
                 )
-                d_val = parse_discount(clean_d_str)
+                d_val = parse_catalog_discount(clean_d_str)
                 if d_val == 0.0 and not is_explicit_zero_discount(clean_d_str):
                     # Try raw float if percentage wasn't matched
                     clean_d = clean_d_str.replace("%", "").strip()

@@ -621,7 +621,11 @@ def assess_pdf_page(
 
 
 def _is_ltr_char(ch: str) -> bool:
-    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+    # Arabic-Indic digits are written left to right too: ٥٠٠٠ must not become ٠٠٠٥
+    return (
+        ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+        or ("\u0660" <= ch <= "\u0669") or ("\u06f0" <= ch <= "\u06f9")
+    )
 
 
 def reconstruct_rtl_line_from_chars(chars: List[Dict[str, Any]]) -> str:
@@ -666,7 +670,7 @@ def reconstruct_rtl_line_from_chars(chars: List[Dict[str, Any]]) -> str:
                     j += 1
                 elif (
                     gap <= 2.5
-                    and nch in (".", "/", "-")
+                    and nch in (".", "/", "-", "\u066b")
                     and j + 1 < n
                     and _is_ltr_char(by_x_asc[j + 1]["c"])
                     and (by_x_asc[j + 1]["bbox"][0] - nx1) <= 2.5

@@ -14,11 +14,14 @@ import pandas as pd
 import numpy as np
 
 try:
+    from .catalog_text import has_forward_pharma_word, is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text
+except ImportError:
+    from catalog_text import has_forward_pharma_word, is_name_column_reversed, parse_catalog_discount, unreverse_catalog_text
+
+try:
     from .normalizer import (
         normalize_arabic_text,
-        parse_discount,
         parse_dosage_and_pack,
-        unreverse_arabic_text,
         is_arabic_text_reversed,
         FORWARD_PHARMA_TOKENS,
         normalize_vendor_name,
@@ -34,9 +37,7 @@ try:
 except ImportError:
     from normalizer import (
         normalize_arabic_text,
-        parse_discount,
         parse_dosage_and_pack,
-        unreverse_arabic_text,
         is_arabic_text_reversed,
         FORWARD_PHARMA_TOKENS,
         normalize_vendor_name,
@@ -401,7 +402,7 @@ def fix_arabic_bidi_if_needed(text: str, force_reverse: Optional[bool] = None) -
     """Detects reversed Arabic characters and returns normalized natural text."""
     if not text or not isinstance(text, str):
         return ""
-    return unreverse_arabic_text(text, force_reverse=force_reverse).strip()
+    return unreverse_catalog_text(text, force_reverse=force_reverse).strip()
 
 
 ALL_EASTERN_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
@@ -961,6 +962,11 @@ class PDFCatalogParser:
                                             self._established_geometry = new_geom
                                             self._established_groups = new_groups
 
+                                        # Letterhead boxes carry no product rows; reporting them would mark a full list as partial
+                                        if not p_items and self._is_letterhead_table(t_extract):
+                                            structural_tables.add(t)
+                                            continue
+
                                         structural_tables.add(t)
                                         if hasattr(t, 'bbox') and t.bbox:
                                             covered_bboxes.append(t.bbox)
@@ -1142,7 +1148,7 @@ class PDFCatalogParser:
                                                     if d_idx is not None and d_idx < len(row_cells) and row_cells[d_idx]:
                                                         raw_d_cell = str(row_cells[d_idx]).strip()
                                                         raw_d_val = self._extract_raw_float(raw_d_cell)
-                                                        rej_d = parse_discount(raw_d_cell)
+                                                        rej_d = parse_catalog_discount(raw_d_cell)
                                                         if rej_d == 0.0 and raw_d_val > 85.0:
                                                             rej_d = round(raw_d_val / 100.0, 4)
                                                             rej_reason = f"invalid_discount_{rej_d}"
@@ -1539,6 +1545,15 @@ class PDFCatalogParser:
         ]
         return len(labels) >= 3 and all(label in headers or label[::-1] in headers for label in labels)
 
+    @staticmethod
+    def _is_letterhead_table(table_data: list) -> bool:
+        """True for a company name/address/date box: no column heading and no cell that is just a number."""
+        cells = [str(c).strip() for row in table_data or [] for c in row if c and str(c).strip()]
+        return bool(cells) and not any(
+            is_genuine_header_cell(c) or re.fullmatch(r"\d+(?:[.,٫]\d+)?\s*%?", c.translate(ALL_EASTERN_DIGITS))
+            for c in cells
+        )
+
     def _is_likely_catalog_table(self, table_data: list) -> bool:
         """
         Determines whether a raw table is likely an actual product catalog table
@@ -1629,7 +1644,7 @@ class PDFCatalogParser:
                         continue
                     
                     price_val = self._parse_price(row[5] if len(row) > 5 else '')
-                    disc_val = parse_discount(row[3] if len(row) > 3 else '')
+                    disc_val = parse_catalog_discount(row[3] if len(row) > 3 else '')
                     
                     if 0 < disc_val <= 0.85 and 0 < price_val <= 10000.0:
                         raw_name = decode_greek_arwasoft(raw_name)
@@ -1671,13 +1686,13 @@ class PDFCatalogParser:
                         is_c2_num = bool(re.search(r'^\d+(?:\.\d+)?$', c2.translate(EASTERN_ARABIC_DIGITS)))
                         if is_c0_num and not is_c2_num:
                             p_val = self._parse_price(c0)
-                            d_val = parse_discount(c1)
+                            d_val = parse_catalog_discount(c1)
                             raw_p_num = self._extract_raw_float(c0)
                             raw_d_num = self._extract_raw_float(c1)
                             raw_name = c2
                         elif is_c2_num and not is_c0_num:
                             p_val = self._parse_price(c2)
-                            d_val = parse_discount(c1)
+                            d_val = parse_catalog_discount(c1)
                             raw_p_num = self._extract_raw_float(c2)
                             raw_d_num = self._extract_raw_float(c1)
                             raw_name = c0
@@ -1686,13 +1701,13 @@ class PDFCatalogParser:
                             text_in_c2 = len(re.findall(r'[a-zA-Z\u0600-\u06ff\u0380-\u03ff]', c2))
                             if text_in_c2 >= text_in_c0:
                                 p_val = self._parse_price(c0)
-                                d_val = parse_discount(c1)
+                                d_val = parse_catalog_discount(c1)
                                 raw_p_num = self._extract_raw_float(c0)
                                 raw_d_num = self._extract_raw_float(c1)
                                 raw_name = c2
                             else:
                                 p_val = self._parse_price(c2)
-                                d_val = parse_discount(c1)
+                                d_val = parse_catalog_discount(c1)
                                 raw_p_num = self._extract_raw_float(c2)
                                 raw_d_num = self._extract_raw_float(c1)
                                 raw_name = c0
@@ -1747,8 +1762,8 @@ class PDFCatalogParser:
                     continue
                 sample_candidates.append(r)
             
-            c0_disc_count = sum(1 for r in sample_candidates if 0.01 <= parse_discount(r[0]) <= 0.85)
-            c3_disc_count = sum(1 for r in sample_candidates if 0.01 <= parse_discount(r[3]) <= 0.85)
+            c0_disc_count = sum(1 for r in sample_candidates if 0.01 <= parse_catalog_discount(r[0]) <= 0.85)
+            c3_disc_count = sum(1 for r in sample_candidates if 0.01 <= parse_catalog_discount(r[3]) <= 0.85)
             is_hadhaba = c3_disc_count > c0_disc_count or ('هضبة' in self.warehouse_name or 'الهضبة' in self.warehouse_name or 'الهضبه' in self.warehouse_name)
 
             for row_index, r in enumerate(filtered_rows):
@@ -1771,13 +1786,13 @@ class PDFCatalogParser:
 
                     raw_name = r[1]
                     if is_hadhaba:
-                        d_val = parse_discount(r[3])
+                        d_val = parse_catalog_discount(r[3])
                         disc_cell = r[3]
                         p_val = self._parse_price(r[2])
                         raw_d_num = self._extract_raw_float(r[3])
                         raw_p_num = self._extract_raw_float(r[2])
                     else:
-                        d_val = parse_discount(r[0])
+                        d_val = parse_catalog_discount(r[0])
                         disc_cell = r[0]
                         raw_d_num = self._extract_raw_float(r[0])
                         v2 = self._parse_price(r[2])
@@ -1899,6 +1914,9 @@ class PDFCatalogParser:
                 if case_a_records else bool(tbl_hdr_price_first)
             )
             is_table_reversed = (rev_votes >= 2 and rev_votes > fwd_votes * 2)
+            is_name_col_reversed = name_idx is not None and is_name_column_reversed(
+                r[name_idx] for r in data_rows if r and name_idx < len(r)
+            )
             
             for row_index, row in enumerate(data_rows, len(sub_t) - len(data_rows)):
                 if not row or all(not cell for cell in row):
@@ -1917,11 +1935,11 @@ class PDFCatalogParser:
                             if m0 and m1:
                                 if case_a_first_is_price:
                                     price_val = self._parse_price(parts[0])
-                                    discount_val = parse_discount(parts[1])
+                                    discount_val = parse_catalog_discount(parts[1])
                                     raw_p_num = self._extract_raw_float(parts[0])
                                     raw_d_num = self._extract_raw_float(parts[1])
                                 else:
-                                    discount_val = parse_discount(parts[0])
+                                    discount_val = parse_catalog_discount(parts[0])
                                     price_val = self._parse_price(parts[1])
                                     raw_d_num = self._extract_raw_float(parts[0])
                                     raw_p_num = self._extract_raw_float(parts[1])
@@ -1977,7 +1995,7 @@ class PDFCatalogParser:
                 disc_lines = [ln.strip() for ln in raw_discount_cell.split('\n') if ln.strip()]
 
                 # Check for shifted discount column placed on a separate line inside name_cell (e.g. Al-Forsan page 6: "سيدرال فورت ق \n 27")
-                if len(name_lines) > 1 and (not raw_discount_cell or (not is_explicit_zero_discount(raw_discount_cell) and parse_discount(raw_discount_cell) == 0.0)):
+                if len(name_lines) > 1 and (not raw_discount_cell or (not is_explicit_zero_discount(raw_discount_cell) and parse_catalog_discount(raw_discount_cell) == 0.0)):
                     m_last = re.fullmatch(r'(\d{1,2}(?:\.\d+)?)\s*%?', name_lines[-1].strip().translate(ALL_EASTERN_DIGITS))
                     if m_last:
                         try:
@@ -2036,7 +2054,7 @@ class PDFCatalogParser:
                     # Inline discount recovery (e.g. shifted column: "سيدرال اكتف \n 27" or "27%")
                     # Must be preceded by newline or explicitly suffixed with % to avoid capturing pack numbers (e.g. باكت 10)
                     m_inline = re.search(r'(?:\n\s*(\d{1,2}(?:\.\d+)?)\s*%?\s*$|\s+(\d{1,2}(?:\.\d+)?)\s*%\s*$)', sub_name)
-                    if m_inline and (not sub_disc_str or (not is_explicit_zero_discount(sub_disc_str) and parse_discount(sub_disc_str) == 0.0)):
+                    if m_inline and (not sub_disc_str or (not is_explicit_zero_discount(sub_disc_str) and parse_catalog_discount(sub_disc_str) == 0.0)):
                         try:
                             val_str = m_inline.group(1) or m_inline.group(2)
                             val_cand = float(val_str)
@@ -2050,7 +2068,7 @@ class PDFCatalogParser:
                     decoded_sub_name = decode_custom_catalog_glyphs(cleaned_sub_name)
 
                     price_val = self._parse_price(sub_price_str)
-                    discount_val = parse_discount(sub_disc_str)
+                    discount_val = parse_catalog_discount(sub_disc_str)
 
                     # Recover glued price/discount if single item and either was merged or missed
                     if len(sub_items) == 1 and (discount_val <= 0.0 or price_val <= 0.0):
@@ -2061,7 +2079,7 @@ class PDFCatalogParser:
                             m_both = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(\d+(?:\.\d+)?)', c_str)
                             if m_both:
                                 if discount_val <= 0.0:
-                                    discount_val = parse_discount(m_both.group(1))
+                                    discount_val = parse_catalog_discount(m_both.group(1))
                                     sub_disc_str = m_both.group(1)
                                 if price_val <= 0.0:
                                     price_val = self._parse_price(m_both.group(2))
@@ -2071,18 +2089,20 @@ class PDFCatalogParser:
                                 if price_val <= 0.0:
                                     price_val = self._parse_price(m_both2.group(1))
                                 if discount_val <= 0.0:
-                                    discount_val = parse_discount(m_both2.group(2))
+                                    discount_val = parse_catalog_discount(m_both2.group(2))
                                     sub_disc_str = m_both2.group(2)
                                 break
                             m_both3 = re.search(r'(\d+(?:\.\d+)?)\s*%\s*$', c_str)
                             if m_both3 and discount_val <= 0.0:
-                                discount_val = parse_discount(m_both3.group(1))
+                                discount_val = parse_catalog_discount(m_both3.group(1))
                                 sub_disc_str = m_both3.group(1)
 
                     latin_chars = len(re.findall(r'[a-zA-Z]', decoded_sub_name))
                     arabic_chars = len(re.findall(r'[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufeff]', decoded_sub_name))
                     if latin_chars > arabic_chars:
                         item_name = fix_arabic_bidi_if_needed(decoded_sub_name, force_reverse=False)
+                    elif is_name_col_reversed and not has_forward_pharma_word(decoded_sub_name):
+                        item_name = fix_arabic_bidi_if_needed(decoded_sub_name, force_reverse=True)
                     elif is_cell_reversed and not any(w in decoded_sub_name for w in FORWARD_PHARMA_TOKENS):
                         item_name = fix_arabic_bidi_if_needed(decoded_sub_name, force_reverse=True)
                     elif is_arabic_text_reversed(decoded_sub_name):
@@ -2397,7 +2417,7 @@ class PDFCatalogParser:
                     # Find discount before price
                     m_disc = re.search(r'(\d+(?:\.\d+)?)\s*%?$', prefix)
                     if m_disc:
-                        discount_val = parse_discount(m_disc.group(1))
+                        discount_val = parse_catalog_discount(m_disc.group(1))
                         raw_name = prefix[:m_disc.start()].strip()
                         if len(raw_name) >= 2 and discount_val > 0 and 0 < price_val < 10000:
                             raw_name = decode_greek_arwasoft(raw_name)
@@ -2434,7 +2454,7 @@ class PDFCatalogParser:
                 m = re.search(r'(\d+(?:\.\d+)?)\s*$', line)
                 if not m:
                     continue
-                disc_val = parse_discount(m.group(1))
+                disc_val = parse_catalog_discount(m.group(1))
                 prefix = line[:m.start()].strip()
                 m_price = re.search(r'(\d+(?:\.\d+)?)\s*(?:ج|جنيه)?\s*$', prefix)
                 if not m_price:
@@ -2636,11 +2656,11 @@ class PDFCatalogParser:
         for r_idx, (r_bbox, c0_str, c1_str, v0, v1, item_name) in enumerate(candidate_rows):
             if first_is_price:
                 p_val = self._parse_price(c0_str)
-                disc_val = parse_discount(c1_str)
+                disc_val = parse_catalog_discount(c1_str)
                 raw_p_num, raw_d_num = v0, v1
                 disc_str = c1_str
             else:
-                disc_val = parse_discount(c0_str)
+                disc_val = parse_catalog_discount(c0_str)
                 p_val = self._parse_price(c1_str)
                 raw_d_num, raw_p_num = v0, v1
                 disc_str = c0_str
@@ -2726,7 +2746,7 @@ class PDFCatalogParser:
             disc_val = 0.0
             price_val = 0.0
             if discs:
-                disc_val = parse_discount(discs[0][4])
+                disc_val = parse_catalog_discount(discs[0][4])
             if prices:
                 price_val = self._parse_price(prices[0][4])
                         
@@ -2845,7 +2865,7 @@ class PDFCatalogParser:
                     continue
 
                 clean_name = decode_custom_catalog_glyphs(raw_n)
-                clean_name = unreverse_arabic_text(clean_name)
+                clean_name = unreverse_catalog_text(clean_name)
                 clean_name = re.sub(r'\s+', ' ', clean_name).strip()
                 if not clean_name or len(clean_name) < 3 or is_catalog_noise(clean_name):
                     continue
@@ -2935,7 +2955,7 @@ class PDFCatalogParser:
                 if any(kw in raw_name for kw in ["إسم", "الصنف", "السعر", "الخصم"]) or is_catalog_noise(raw_name) or len(raw_name) < 2:
                     continue
                 decoded_name = decode_custom_catalog_glyphs(raw_name)
-                item_name = unreverse_arabic_text(decoded_name, force_reverse=False)
+                item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
                 v0 = self._extract_raw_float(c0_str)
                 v1 = self._extract_raw_float(c1_str)
                 r_bbox = [
@@ -3016,10 +3036,10 @@ class PDFCatalogParser:
         for r_idx, (c0_str, c1_str, v0, v1, item_name, r_bbox) in enumerate(candidate_rows, start=1):
             if first_is_price:
                 p_val = self._parse_price(c0_str)
-                disc_val = parse_discount(c1_str)
+                disc_val = parse_catalog_discount(c1_str)
                 raw_p_num, raw_d_num = v0, v1
             else:
-                disc_val = parse_discount(c0_str)
+                disc_val = parse_catalog_discount(c0_str)
                 p_val = self._parse_price(c1_str)
                 raw_d_num, raw_p_num = v0, v1
 
@@ -3191,7 +3211,7 @@ class PDFCatalogParser:
             m = re.search(r'(\d+(?:\.\d+)?)\s*$', line)
             if not m:
                 continue
-            disc_val = parse_discount(m.group(1))
+            disc_val = parse_catalog_discount(m.group(1))
             prefix = line[:m.start()].strip()
             
             m_price = re.search(r'(\d+(?:\.\d+)?)\s*(?:ج|جنيه)?\s*$', prefix)
@@ -3360,7 +3380,7 @@ class PDFCatalogParser:
                     if is_catalog_noise(raw_name) or len(raw_name) < 2:
                         continue
                     price_val = self._parse_price(p_words[0])
-                    disc_val = parse_discount(d_words[0])
+                    disc_val = parse_catalog_discount(d_words[0])
                     
                     if 0 < disc_val <= 0.85 and 0 < price_val <= 10000.0:
                         raw_name = decode_greek_arwasoft(raw_name)
@@ -3431,7 +3451,7 @@ class PDFCatalogParser:
                     if is_catalog_noise(raw_name) or len(raw_name) < 2:
                         continue
                     price_val = self._parse_price(p_words[0])
-                    disc_val = parse_discount(d_words[0])
+                    disc_val = parse_catalog_discount(d_words[0])
                     
                     if 0 < disc_val <= 0.85 and 0 < price_val <= 10000.0:
                         raw_name = fix_arwasoft_arabic_numbers(raw_name)
@@ -3463,7 +3483,7 @@ class PDFCatalogParser:
         m1 = re.search(r'(\d+(?:\.\d+)?)\s*(?:ج|جنيه|egp)?\s+(\d+(?:\.\d+)?)\s*%\s*$', clean_line, re.IGNORECASE)
         if m1:
             price_val = self._parse_price(m1.group(1))
-            disc_val = parse_discount(m1.group(2))
+            disc_val = parse_catalog_discount(m1.group(2))
             raw_name = clean_line[:m1.start()].strip()
             if not is_catalog_noise(raw_name) and 0.0 < disc_val <= 0.85 and 0.0 < price_val < 10000.0:
                 item_name = fix_arabic_bidi_if_needed(raw_name)
@@ -3483,7 +3503,7 @@ class PDFCatalogParser:
         # Case 2: Name ... Discount% ... Price
         m2 = re.search(r'(\d+(?:\.\d+)?)\s*%\s+(\d+(?:\.\d+)?)\s*$', clean_line)
         if m2:
-            disc_val = parse_discount(m2.group(1))
+            disc_val = parse_catalog_discount(m2.group(1))
             price_val = self._parse_price(m2.group(2))
             raw_name = clean_line[:m2.start()].strip()
             if not is_catalog_noise(raw_name) and 0.0 < disc_val <= 0.85 and 0.0 < price_val < 10000.0:
@@ -3504,7 +3524,7 @@ class PDFCatalogParser:
         # Case 3: Standard single price + discount pattern
         m3 = re.search(r'(\d+(?:\.\d+)?)\s*%\s*$', clean_line)
         if m3:
-            disc_val = parse_discount(m3.group(1))
+            disc_val = parse_catalog_discount(m3.group(1))
             prefix = clean_line[:m3.start()].strip()
             m_pr = re.search(r'(\d+(?:\.\d+)?)\s*$', prefix)
             if m_pr:

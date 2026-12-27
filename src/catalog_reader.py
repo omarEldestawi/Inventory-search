@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 try:
+    from .catalog_text import has_forward_pharma_word, parse_catalog_discount, unreverse_catalog_text
+except ImportError:
+    from catalog_text import has_forward_pharma_word, parse_catalog_discount, unreverse_catalog_text
+
+try:
     from .normalizer import (
         ARABIC_CHAR_MAP,
         EASTERN_ARABIC_DIGITS,
@@ -24,10 +29,9 @@ try:
         is_arabic_text_reversed,
         is_catalog_noise,
         normalize_arabic_text,
-        parse_discount,
+        parse_discount,  # noqa: F401 (imported from here by callers)
         parse_dosage_and_pack,
         strip_illegal_characters,
-        unreverse_arabic_text,
     )
 except ImportError:
     from normalizer import (
@@ -40,10 +44,9 @@ except ImportError:
         is_arabic_text_reversed,
         is_catalog_noise,
         normalize_arabic_text,
-        parse_discount,
+        parse_discount,  # noqa: F401 (imported from here by callers)
         parse_dosage_and_pack,
         strip_illegal_characters,
-        unreverse_arabic_text,
     )
 
 logger = logging.getLogger("CatalogReader")
@@ -88,6 +91,10 @@ def is_genuine_header_cell(val: Any) -> bool:
         "صافى الفاتورة", "صافي الفاتورة", "مجموع", "المجموع"
     }
     if norm in header_exact or norm.strip(".:/\\- #") in header_exact:
+        return True
+    # Price tiers are printed as a lone Latin letter beside the label, e.g. "خصم C"
+    untiered = re.sub(r"(?<!\w)[a-z](?!\w)", "", norm).strip(".:/\\- #()")
+    if untiered != norm and len(untiered) >= 3 and untiered in header_exact:
         return True
 
     tokens = set(re.findall(r'[\w%]+', norm))
@@ -537,6 +544,22 @@ def classify_column_role(header_text: str, sample_cells: Optional[Sequence[Any]]
     return "unknown"
 
 
+CASH_DISCOUNT_LABELS = {"نقدى", "نقدي", "ىدقن", "يدقن"}
+
+
+def is_cash_discount_header(header_text: Any, cells: Sequence[Any]) -> bool:
+    """
+    True for a discount column titled only 'نقدى' (cash). The same word is a zero-discount
+    value inside a row, so the column body must hold plain discount percentages.
+    """
+    label = unicodedata.normalize("NFKD", str(header_text or "")).strip().strip(".:/\\- #%")
+    if label not in CASH_DISCOUNT_LABELS:
+        return False
+    texts = [str(c).strip().translate(ALL_EASTERN_DIGITS) for c in cells if c is not None and str(c).strip()]
+    numbers = [extract_raw_float_value(t) for t in texts if re.fullmatch(r"\d+(?:[.,٫]\d+)?\s*%?", t)]
+    return len(numbers) >= 1 and len(numbers) >= len(texts) * 0.8 and all(0.0 <= v <= 85.0 for v in numbers)
+
+
 def detect_product_groups(
     geometry: TableGeometry,
     raw_data: List[List[Any]],
@@ -572,6 +595,16 @@ def detect_product_groups(
         bool(c_idx < len(clean_headers) and clean_headers[c_idx] and is_genuine_header_cell(clean_headers[c_idx]))
         for c_idx in range(n)
     ]
+
+    if "price" in roles and "discount" not in roles:
+        explicit_price = any(r == "price" and has_explicit_header[i] for i, r in enumerate(roles))
+        for idx, raw_c in enumerate(retained):
+            hdr = clean_headers[idx] if idx < len(clean_headers) else ""
+            if explicit_price and not has_explicit_header[idx] and is_cash_discount_header(
+                hdr, [r[raw_c] for r in sample_rows if raw_c < len(r)]
+            ):
+                roles[idx] = "discount"
+                has_explicit_header[idx] = True
 
     # Validate established groups against current detected roles
     if established_groups:
@@ -1048,7 +1081,7 @@ def extract_item_from_group_row(
     raw_discount_cell = str(row[group.discount_col]).strip() if group.discount_col is not None and group.discount_col < len(row) and row[group.discount_col] is not None else ""
 
     price_val = extract_raw_float_value(raw_price_cell)
-    discount_val = parse_discount(raw_discount_cell)
+    discount_val = parse_catalog_discount(raw_discount_cell)
     if discount_val == 0.0 and not is_explicit_zero_discount(raw_discount_cell):
         raw_d_num_early = extract_raw_float_value(raw_discount_cell)
         if 0.85 < raw_d_num_early <= 1.0:
@@ -1071,7 +1104,7 @@ def extract_item_from_group_row(
         coord_text = reconstruct_cell_text_from_chars(page_chars, row_bboxes[name_idx])
         if coord_text and len(coord_text) >= 2:
             decoded_name = decode_custom_catalog_glyphs(coord_text)
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=False)
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
             reconstructed_from_chars = True
 
     if not reconstructed_from_chars:
@@ -1084,19 +1117,19 @@ def extract_item_from_group_row(
         # Apply group-level reading direction voting
         if latin_chars > arabic_chars:
             # Predominantly Latin text: preserve forward order
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=False)
-        elif any(w in decoded_name for w in FORWARD_PHARMA_TOKENS) and not is_arabic_text_reversed(decoded_name):
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
+        elif has_forward_pharma_word(decoded_name) and not is_arabic_text_reversed(decoded_name):
             # Clearly forward Arabic text: preserve forward order
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=False)
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
         elif group_direction == "reversed":
             # Group is reversed: un-reverse ambiguous or reversed rows
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=True)
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=True)
         elif is_arabic_text_reversed(decoded_name):
             # Group is not reversed, but this individual row is reversed
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=True)
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=True)
         else:
             # Default forward
-            item_name = unreverse_arabic_text(decoded_name, force_reverse=False)
+            item_name = unreverse_catalog_text(decoded_name, force_reverse=False)
 
     # Check for unmapped or suspicious characters remaining in item_name
     try:
@@ -1377,7 +1410,7 @@ def parse_structural_table(
                 group_diag.rejected_rows += 1
                 rej_p = extract_raw_float_value(price_val) if price_val is not None else 0.0
                 rej_d_raw = extract_raw_float_value(disc_val) if disc_val is not None else 0.0
-                rej_d = parse_discount(str(disc_val)) if disc_val is not None else 0.0
+                rej_d = parse_catalog_discount(str(disc_val)) if disc_val is not None else 0.0
                 if rej_d == 0.0 and rej_d_raw > 85.0:
                     rej_d = round(rej_d_raw / 100.0, 4)
                 elif rej_d == 0.0 and 0.85 < rej_d_raw <= 1.0:
@@ -1388,9 +1421,9 @@ def parse_structural_table(
                     cleaned_disp = re.sub(r"^\s*[\u1800-\u18af\s]+\n", "", disp_item_name)
                     decoded_disp = decode_custom_catalog_glyphs(cleaned_disp)
                     if group_direction == "reversed" or is_arabic_text_reversed(decoded_disp):
-                        disp_item_name = unreverse_arabic_text(decoded_disp, force_reverse=True)
+                        disp_item_name = unreverse_catalog_text(decoded_disp, force_reverse=True)
                     else:
-                        disp_item_name = unreverse_arabic_text(decoded_disp, force_reverse=False)
+                        disp_item_name = unreverse_catalog_text(decoded_disp, force_reverse=False)
 
                 rej_item_dict = {
                     "warehouse_name": warehouse_name,
@@ -1591,7 +1624,7 @@ def validate_catalog_item(item_data: dict[str, Any]) -> tuple[bool, Optional[str
                         is_pct = "%" in s_disc
                         clean_disc = s_disc.replace("%", "").replace(",", ".").translate(ALL_EASTERN_DIGITS).strip()
                         raw_num = float(clean_disc)
-                        if is_pct or raw_num > 1.0:
+                        if is_pct or raw_num > 1.0 or clean_disc == "1":
                             discount_val = raw_num / 100.0
                         else:
                             discount_val = raw_num

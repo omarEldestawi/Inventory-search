@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Old-format `.xls` price lists load (adds the `xlrd` dependency).
 - A list with no header row, no valid prices, or that cannot be opened is reported as failed with a reason, instead of loading with prices of 0.
 - A message names every Excel or CSV list with no usable items, including lists where every discount is missing.
+- PDF lists whose discount column is titled `خصم C` (any single letter) or only `نقدى` load in full.
+- PDF medicine names and numbers that were stored backwards read correctly, based on the direction of the whole name column.
+- A printed discount of `1` is read as 1%, and Arabic decimals such as `٢٩٫٥` keep their fraction.
+- Company letterhead boxes no longer mark a complete PDF list as partially recovered.
+- Automatic recovery no longer guesses a replacement for a printed price above 10,000; the row stays in Review.
+- Saving a correction with a discount below 1% asks whether a whole percentage was meant.
 
 ## [2.7.2] - 2026-11-14
 

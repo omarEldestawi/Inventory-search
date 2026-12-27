@@ -303,3 +303,11 @@ def test_gui_shows_one_warning_for_a_batch(monkeypatch):
     assert len(shown) == 1
     assert "a.xlsx" in shown[0] and "b.xls" in shown[0]
     assert "c.pdf" not in shown[0] and "removed.csv" not in shown[0]
+
+
+@pytest.mark.parametrize("discounts, expected", [([24, 1], [0.24, 0.01]), ([0.24, 1], [0.24, None])])
+def test_discount_of_one_depends_on_the_column_format(tmp_path, discounts, expected):
+    path = str(tmp_path / "list.xlsx")
+    _write_xlsx_rows(path, [["الصنف", "السعر", "الخصم"], ["بانادول اقراص", 50, discounts[0]], ["لانتوس اقلام", 1244, discounts[1]]])
+    rates = inspect_catalog(path).dataframe["discount_rate"].tolist()
+    assert [None if pd.isna(r) else r for r in rates] == expected

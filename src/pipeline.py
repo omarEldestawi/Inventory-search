@@ -23,7 +23,8 @@ try:
     from .order_parser import is_old_price_item, ExcludedItem
     from .allocator import MedicineAllocator, evaluate_above_average_discounts
     from .report_generator import ArabicExcelReportGenerator
-    from .normalizer import parse_discount, normalize_vendor_name, parse_dosage_and_pack, normalize_arabic_text
+    from .catalog_text import parse_catalog_discount
+    from .normalizer import normalize_vendor_name, parse_dosage_and_pack, normalize_arabic_text
     from .average_discounts import load_average_discounts_file, resolve_default_avg_discounts_path
     from .catalog_diagnostics import (
         FileFingerprint,
@@ -40,7 +41,8 @@ except ImportError:
     from order_parser import is_old_price_item, ExcludedItem
     from allocator import MedicineAllocator, evaluate_above_average_discounts
     from report_generator import ArabicExcelReportGenerator
-    from normalizer import parse_discount, normalize_vendor_name, parse_dosage_and_pack, normalize_arabic_text
+    from catalog_text import parse_catalog_discount
+    from normalizer import normalize_vendor_name, parse_dosage_and_pack, normalize_arabic_text
     from average_discounts import load_average_discounts_file, resolve_default_avg_discounts_path
     from catalog_diagnostics import (
         FileFingerprint,
@@ -722,13 +724,19 @@ def _parse_single_excel_catalog_sheet(
     except ImportError:
         from catalog_reader import is_explicit_zero_discount
 
+    # Percent-formatted cells arrive as fractions (0.24); there a 1 means 100%, not a printed 1%
+    disc_numbers = pd.to_numeric(data_df.iloc[:, disc_idx], errors='coerce').dropna() if disc_idx is not None else []
+    disc_is_fraction = len(disc_numbers) > 0 and max(disc_numbers) <= 1.0 and any(0.0 < v < 1.0 for v in disc_numbers)
+
     def _safe_excel_discount(val):
         if pd.isna(val) or val is None or not str(val).strip():
             return None
         s = str(val).strip()
         if is_explicit_zero_discount(s):
             return 0.0
-        d = parse_discount(s)
+        if disc_is_fraction and s in ("1", "1.0"):
+            return None
+        d = parse_catalog_discount(s)
         if d == 0.0 and not is_explicit_zero_discount(s):
             return None
         return d

@@ -28,6 +28,11 @@ import pandas as pd
 import pymupdf
 
 try:
+    from .catalog_text import parse_catalog_discount, unreverse_catalog_text
+except ImportError:
+    from catalog_text import parse_catalog_discount, unreverse_catalog_text
+
+try:
     from .catalog_diagnostics import CatalogResult, ReviewIssue
     from .catalog_reader import (
         ALL_EASTERN_DIGITS,
@@ -38,9 +43,7 @@ try:
         is_explicit_zero_discount,
         is_genuine_header_cell,
         normalize_arabic_text,
-        parse_discount,
         parse_dosage_and_pack,
-        unreverse_arabic_text,
         validate_catalog_item,
     )
 except ImportError:
@@ -54,9 +57,7 @@ except ImportError:
         is_explicit_zero_discount,
         is_genuine_header_cell,
         normalize_arabic_text,
-        parse_discount,
         parse_dosage_and_pack,
-        unreverse_arabic_text,
         validate_catalog_item,
     )
 
@@ -109,7 +110,7 @@ def reconstruct_wrapped_name(raw_name: str) -> str:
         elif is_arabic_text_reversed(line):
             # Arabic line detected as reversed
             decoded = decode_custom_catalog_glyphs(line)
-            line_clean = unreverse_arabic_text(decoded, force_reverse=True)
+            line_clean = unreverse_catalog_text(decoded, force_reverse=True)
             cleaned_lines.append(line_clean.strip())
         else:
             decoded = decode_custom_catalog_glyphs(line)
@@ -120,6 +121,39 @@ def reconstruct_wrapped_name(raw_name: str) -> str:
 
     reconstructed = " ".join(cleaned_lines)
     return re.sub(r"\s+", " ", reconstructed).strip()
+
+
+ARABIC_DIGIT_WORD = re.compile(r"[\u0660-\u0669\u06f0-\u06f9.,\u066b/%]{2,}")
+
+
+def _read_arabic_digits_by_position(page: Any, clip: Any, words: List[Any]) -> List[Any]:
+    """
+    Some catalogs store Arabic digits right to left in the text layer (12250 arrives as 05221).
+    Rebuild those numbers from where each digit is printed.
+    """
+    if not any(ARABIC_DIGIT_WORD.fullmatch(w[4]) for w in words):
+        return words
+    chars = [
+        ch
+        for block in page.get_text("rawdict", clip=clip).get("blocks", [])
+        for line in block.get("lines", [])
+        for span in line.get("spans", [])
+        for ch in span.get("chars", [])
+    ]
+    fixed = []
+    for w in words:
+        if ARABIC_DIGIT_WORD.fullmatch(w[4]):
+            inside = [
+                c for c in chars
+                if w[0] <= (c["bbox"][0] + c["bbox"][2]) / 2.0 <= w[2]
+                and w[1] <= (c["bbox"][1] + c["bbox"][3]) / 2.0 <= w[3]
+                and not c["c"].isspace()
+            ]
+            text = "".join(c["c"] for c in sorted(inside, key=lambda c: c["bbox"][0] + c["bbox"][2]))
+            if sorted(text) == sorted(w[4]):
+                w = (*w[:4], text, *w[5:])
+        fixed.append(w)
+    return fixed
 
 
 def _extract_words_from_pdf_bbox(
@@ -148,7 +182,7 @@ def _extract_words_from_pdf_bbox(
 
         page = doc[page_idx]
         clip_rect = pymupdf.Rect(bbox) + (-2.0, -2.0, 2.0, 2.0)
-        words = page.get_text("words", clip=clip_rect)
+        words = _read_arabic_digits_by_position(page, clip_rect, page.get_text("words", clip=clip_rect))
         # Sort words in reading order: top-to-bottom, left-to-right
         words.sort(key=lambda w: (round(w[1], 1), w[0]))
         return words
@@ -200,7 +234,7 @@ def recover_by_coordinates(
             # Check if discount
             if "%" in s_cell or is_explicit_zero_discount(s_cell):
                 if existing_discount is None:
-                    d = parse_discount(s_cell)
+                    d = parse_catalog_discount(s_cell)
                     if 0.0 < d <= 0.85 or is_explicit_zero_discount(s_cell):
                         existing_discount = d
             elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s_cell.translate(ALL_EASTERN_DIGITS).replace(",", ".")):
@@ -257,7 +291,7 @@ def recover_by_coordinates(
             if is_explicit_zero_discount(tok):
                 stream_discounts.append((w_mid_x, 0.0))
             else:
-                d = parse_discount(tok)
+                d = parse_catalog_discount(tok)
                 if 0.0 <= d <= 0.85:
                     stream_discounts.append((w_mid_x, d))
                 else:
@@ -266,7 +300,7 @@ def recover_by_coordinates(
                         try:
                             v = float(tok_clean)
                             if 0.0 <= v <= 85.0:
-                                stream_discounts.append((w_mid_x, v / 100.0 if v > 1.0 else v))
+                                stream_discounts.append((w_mid_x, v / 100.0 if v >= 1.0 else v))
                         except ValueError:
                             pass
         elif role == "name":
@@ -341,7 +375,7 @@ def recover_by_wrapped_text(
         if not s_cell:
             continue
         if "%" in s_cell or is_explicit_zero_discount(s_cell):
-            d = parse_discount(s_cell)
+            d = parse_catalog_discount(s_cell)
             if 0.0 < d <= 0.85 or is_explicit_zero_discount(s_cell):
                 discounts.append(d)
         elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s_cell.translate(ALL_EASTERN_DIGITS).replace(",", ".")):
@@ -429,12 +463,12 @@ def recover_by_column_roles(
     disc_val: Optional[float] = None
 
     if "%" in cand_a_raw and "%" not in cand_b_raw:
-        disc_val = parse_discount(cand_a_raw)
+        disc_val = parse_catalog_discount(cand_a_raw)
         if disc_val == 0.0 and not is_explicit_zero_discount(cand_a_raw):
             return None
         price_val = cand_b_val
     elif "%" in cand_b_raw and "%" not in cand_a_raw:
-        disc_val = parse_discount(cand_b_raw)
+        disc_val = parse_catalog_discount(cand_b_raw)
         if disc_val == 0.0 and not is_explicit_zero_discount(cand_b_raw):
             return None
         price_val = cand_a_val
@@ -568,7 +602,7 @@ def _evaluate_ocr_candidate_on_crop(
             if disc_c:
                 sd = str(disc_c).strip()
                 if "%" in sd or is_explicit_zero_discount(sd):
-                    d = parse_discount(sd)
+                    d = parse_catalog_discount(sd)
                     if 0.0 <= d <= 0.85:
                         existing_discount = d
                 else:
@@ -577,7 +611,7 @@ def _evaluate_ocr_candidate_on_crop(
                         try:
                             vd = float(sd_num)
                             if 0.0 <= vd <= 85.0:
-                                existing_discount = vd / 100.0 if vd > 1.0 else vd
+                                existing_discount = vd / 100.0 if vd >= 1.0 else vd
                         except ValueError:
                             pass
         else:
@@ -586,7 +620,7 @@ def _evaluate_ocr_candidate_on_crop(
                     continue
                 sc = str(c).strip()
                 if "%" in sc or is_explicit_zero_discount(sc):
-                    d = parse_discount(sc)
+                    d = parse_catalog_discount(sc)
                     if 0.0 <= d <= 0.85:
                         existing_discount = d
                 elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", sc.translate(ALL_EASTERN_DIGITS).replace(",", ".")):
@@ -693,7 +727,7 @@ def _evaluate_ocr_candidate_on_crop(
                     try:
                         val = float(clean_num)
                         if 0.0 <= val <= 85.0:
-                            d_rate = val / 100.0 if val > 1.0 else val
+                            d_rate = val / 100.0 if val >= 1.0 else val
                             disc_tokens.append((bx_mid_pt, d_rate))
                     except ValueError:
                         pass
@@ -1062,6 +1096,10 @@ def run_automatic_recovery(
             if issue.rejection_reason in ("unverified_ocr_strength_sequence", "ambiguous_ocr_decimal"):
                 continue
             if issue.resolved:
+                continue
+            # The printed price was read but is above the limit: any "recovered" price would be a wrong one
+            over_limit = re.fullmatch(r"invalid_price_(\d+(?:\.\d+)?)", str(issue.rejection_reason or ""))
+            if over_limit and float(over_limit.group(1)) >= 10000.0:
                 continue
 
             # Check if this is a region-level issue (image_only or unmapped table region)
