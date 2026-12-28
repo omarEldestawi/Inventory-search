@@ -10,3 +10,4 @@ rapid-table
 onnxruntime
 customtkinter>=5.2.0
 pillow>=10.0.0
+pywebview>=6.2,<7.0
