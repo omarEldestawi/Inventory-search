@@ -352,7 +352,7 @@ class ReviewSession:
                 "id": record["source_id"],
                 "was": bool(record["was_previously_accepted"]),
                 "name": str(candidate.get("item_name") or ""),
-                "price": _finite(candidate.get("base_price")),
+                "price": extract_numeric(candidate.get("base_price")),
                 "discount": None if rate is None else round(rate * 100, 2),
                 "error": "" if record["valid"] else str(record["validation_error"] or "invalid"),
             })

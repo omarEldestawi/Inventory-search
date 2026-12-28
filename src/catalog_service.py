@@ -17,7 +17,9 @@ import hashlib
 import logging
 import math
 import os
+import re
 import threading
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -44,8 +46,12 @@ try:
         parse_dosage_and_pack,
         validate_catalog_item,
     )
-    from .catalog_text import normalize_number_marks
+    from .catalog_text import (
+        has_forward_pharma_word, is_name_column_reversed, normalize_number_marks,
+        parse_catalog_discount, unreverse_catalog_text,
+    )
     from .normalizer import (
+        is_arabic_text_reversed,
         normalize_arabic_text,
         normalize_vendor_name,
         parse_discount,
@@ -72,8 +78,12 @@ except ImportError:
         parse_dosage_and_pack,
         validate_catalog_item,
     )
-    from catalog_text import normalize_number_marks
+    from catalog_text import (
+        has_forward_pharma_word, is_name_column_reversed, normalize_number_marks,
+        parse_catalog_discount, unreverse_catalog_text,
+    )
     from normalizer import (
+        is_arabic_text_reversed,
         normalize_arabic_text,
         normalize_vendor_name,
         parse_discount,
@@ -445,11 +455,11 @@ class CatalogCorrectionService:
                 target_rows.append((issue.source_id, list(issue.raw_cells), issue.resolved))
                 seen_ids.add(issue.source_id)
 
-        for source_id, raw_cells, was_accepted in target_rows:
+        candidates = self._map_table_rows([raw_cells for _, raw_cells, _ in target_rows], mapping)
+        for (source_id, raw_cells, was_accepted), candidate in zip(target_rows, candidates):
             if not raw_cells:
                 continue
 
-            candidate = self._map_raw_cells_to_candidate(raw_cells, mapping)
             valid, err = validate_catalog_item(candidate)
 
             preview_records.append({
@@ -574,6 +584,31 @@ class CatalogCorrectionService:
     # Internal helpers
     # -------------------------------------------------------------------------
 
+    def _map_table_rows(self, rows: List[List[Any]], mapping: Dict[str, int]) -> List[Dict[str, Any]]:
+        """
+        Maps the rows of one table, reading names and discounts as the import does: raw PDF cells can
+        hold backwards Arabic, whose direction is settled for the whole name column.
+        """
+        candidates = [self._map_raw_cells_to_candidate(raw_cells, mapping) for raw_cells in rows]
+        names = [c["item_name"] for c in candidates if isinstance(c.get("item_name"), str)]
+        column_reversed = is_name_column_reversed(names)
+        for candidate in candidates:
+            name, discount = candidate.get("item_name"), candidate.get("discount_rate")
+            if candidate.get("stock_status") is None:
+                candidate.pop("stock_status", None)  # no such column or a blank cell: available, as in the import
+            if isinstance(name, str) and (
+                column_reversed or is_arabic_text_reversed(name) or unicodedata.normalize("NFKC", name) != name
+            ):  # other names were already read by the import
+                forward = has_forward_pharma_word(name) and not is_arabic_text_reversed(name)
+                candidate["item_name"] = unreverse_catalog_text(
+                    name, force_reverse=True if column_reversed and not forward else None
+                ).strip()
+            if isinstance(discount, str):
+                percent = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[%٪]?\s*", normalize_number_marks(discount))
+                if percent and float(percent.group(1)) <= 85:  # larger numbers are left for validation to reject
+                    candidate["discount_rate"] = parse_catalog_discount(normalize_number_marks(discount))
+        return candidates
+
     def _map_raw_cells_to_candidate(
         self, raw_cells: List[Any], mapping: Dict[str, int]
     ) -> Dict[str, Any]:
@@ -667,11 +702,11 @@ class CatalogCorrectionService:
                 target_rows.append((sid, list(issue.raw_cells), issue.resolved, issue.identity))
                 seen_ids.add(sid)
 
-        for source_id, raw_cells, was_accepted, ident in target_rows:
+        candidates = self._map_table_rows([raw_cells for _, raw_cells, _, _ in target_rows], mapping)
+        for (source_id, raw_cells, was_accepted, ident), candidate in zip(target_rows, candidates):
             if not raw_cells:
                 continue
 
-            candidate = self._map_raw_cells_to_candidate(raw_cells, mapping)
             valid, err = validate_catalog_item(candidate)
 
             if valid:

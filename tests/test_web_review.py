@@ -183,3 +183,44 @@ def test_clearer_file_replaces_the_catalog_and_is_read(app, pdf, tmp_path):
     assert app._find(pdf) is None and app._find(clearer) and app.reviewing == clearer
     app.close_review()
     assert app.read == [[clearer]]
+
+
+def mapped_table(pdf, rows):
+    from src.catalog_diagnostics import GroupDiagnostics, PageDiagnostics, RowDiagnostic
+
+    base = base_result(pdf)
+    base.review_issues = []
+    base.dataframe = base.dataframe.iloc[:0]
+    base.diagnostics.pages = [PageDiagnostics(page=1, groups=[GroupDiagnostics(group=0, strategy="table", rows=[
+        RowDiagnostic(page=1, table=1, group=0, row=n, outcome="rejected", raw_cells=cells) for n, cells in enumerate(rows)
+    ])])]
+    return ReviewSession(pdf, base)
+
+
+COLUMNS = {"item_name": 2, "base_price": 1, "discount_rate": 0, "stock_status": 3}
+
+
+def test_column_mapping_reads_backwards_names_and_arabic_numbers(pdf):
+    session = mapped_table(pdf, [
+        ["٢٩٫٥", "٢٠٢", "لﻮﺴﺒﻛ ﻢﺠﻣ ٤٠ ﻢﯿﻣوﺰﯾا"],
+        ["٢٢", "٧٧", "ﺪﻳﺭﻭ ﻢﺟ٢ﻦﻴﻔﻴﺴﻴﺑﺍ"],
+        ["١", "٢٦", "ﻦﻘﺣ ﻢﺟ١ ﺲﻛﻮﻣﻮﻠﻓ"],
+        ["٢٠", "٥٠", "لﻮﺴﺒﻛ ﻢﺠﻣ ٢٠ ﻢﯿﻣوﺰﯾا"],  # two clear rows settle the direction of the column
+    ])
+    preview = session.preview_mapping(1, COLUMNS)
+    assert preview["valid"] == 4
+    assert [(row["price"], row["discount"]) for row in preview["rows"]] == [(202.0, 29.5), (77.0, 22.0), (26.0, 1.0), (50.0, 20.0)]
+    session.apply_mapping(1, COLUMNS)
+    frame = session.result.dataframe
+    assert frame["item_name"].tolist() == ["ايزوميم 40 مجم كبسول", "ابيسيفين 2 جم وريد", "فلوموكس 1 جم حقن", "ايزوميم 20 مجم كبسول"]
+    assert frame["discount_rate"].tolist() == pytest.approx([0.295, 0.22, 0.01, 0.2])
+    assert frame["stock_status"].all(), "a table with no stock column holds available items"
+
+
+def test_column_mapping_keeps_readable_names_and_rejects_a_price_as_discount(pdf):
+    session = mapped_table(pdf, [["225", "24", "هاي بيوتك 1 جم"], ["20", "24", "هاي بيوتك 1 جم", "غير متوفر"]])
+    rows = session.preview_mapping(1, COLUMNS)["rows"]
+    assert [bool(row["error"]) for row in rows] == [True, False]
+    session.apply_mapping(1, COLUMNS)
+    frame = session.result.dataframe
+    assert frame["item_name"].tolist() == ["هاي بيوتك 1 جم"] and not frame["stock_status"].iloc[0]
