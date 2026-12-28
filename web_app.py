@@ -3,8 +3,8 @@
 Modern desktop window (WebView2 through pywebview) for the procurement optimizer.
 
 The page in web_ui/ only displays state and sends requests. Classification, inspection, validation and
-the partial-import gate use the same model, controller and pipeline as app_gui.py. Review & Fix opens
-the existing CatalogReviewWindow in its own process, because Tk and WebView2 each need a main thread.
+the partial-import gate use the same model, controller and pipeline as app_gui.py. Review & Fix is in
+web_review.py.
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from src.pipeline import (
 )
 from src import updater as updater_module
 from src.updater import AutoUpdateManager, _shutdown_child_workers, acquire_app_mutex
+from web_review import ReviewSession
 
 logger = logging.getLogger("WebApp")
 
@@ -49,6 +50,7 @@ SUPPORTED_EXTENSIONS = {".pdf", ".xlsx", ".xls", ".csv"}
 TO_MODEL_CATEGORY = {"order": "Order", "catalog": "Catalog", "avg_discounts": "AvgDiscounts"}
 TO_UI_CATEGORY = {value: key for key, value in TO_MODEL_CATEGORY.items()}
 PDF_READER_TIMEOUT = 180
+PAGE_PORT = 42001
 
 
 def _norm(path: str) -> str:
@@ -62,28 +64,6 @@ def _number(value: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return number if math.isfinite(number) else 0.0
-
-
-def run_review_window(path: str, theme: str, connection) -> None:
-    """Child process: shows the classic Review & Fix window, then reports the reviewed file's path."""
-    import customtkinter as ctk
-    from app_gui import CatalogReviewWindow
-
-    with connection:
-        ctk.set_appearance_mode(theme)
-        root = ctk.CTk()
-        root.withdraw()
-        window = CatalogReviewWindow(root, path)
-        window.transient("")  # a window that belongs to a hidden root stays hidden
-        window.deiconify()
-        scale = window._get_window_scaling()
-        if window.winfo_screenwidth() < 1240 * scale or window.winfo_screenheight() < 880 * scale:
-            window.state("zoomed")
-        window.lift()
-        window.focus_force()
-        root.wait_window(window)
-        connection.send(window.catalog_path)  # differs from path after "replace with clearer source"
-        root.destroy()
 
 
 class WebAppController:
@@ -105,6 +85,8 @@ class WebAppController:
         self.progress = 0.0
         self.status = ""
         self.reviewing: Optional[str] = None
+        self.session: Optional[ReviewSession] = None
+        self._review_token: Optional[object] = None
         self.revision = 0
         self.generation = 0
         self._requests: Dict[str, tuple] = {}
@@ -462,52 +444,66 @@ class WebAppController:
         }
 
     # ---- Review & Fix ----------------------------------------------------------------------------
-    def review(self, path: str, theme: str = "system") -> None:
+    def review(self, path: str, changed: bool = False) -> Optional[dict]:
+        """Opens a catalog for review and returns what the page shows, or None. Blocks while the catalog is read."""
         with self._lock:
             item = self._find(path)
             if item is None or item.category != "Catalog" or path in self._requests or self.waiting:
-                return
+                return None
             if not self._editable():
-                return
+                return None
+            token = self._review_token = object()
             self.reviewing = path
             self.gate = None
-            self.status = f"نافذة المراجعة مفتوحة / Review window open: {item.filename}"
+            self.status = f"المراجعة مفتوحة / Reviewing: {item.filename}"
         self.changed()
-        threading.Thread(
-            target=self._review_worker, args=(path, theme if theme in ("light", "dark") else "system"),
-            name="CatalogReview", daemon=True,
-        ).start()
-
-    def _review_worker(self, path: str, theme: str) -> None:
-        reviewed, error = path, ""
+        session, error = None, ""
         try:
-            context = multiprocessing.get_context("spawn")
-            incoming, outgoing = context.Pipe(duplex=False)
-            with incoming, outgoing:
-                process = context.Process(target=run_review_window, args=(path, theme, outgoing), daemon=True)
-                process.start()
-                outgoing.close()
-                reviewed = incoming.recv()
-                process.join()
-        except EOFError:
-            error = "Review window closed unexpectedly"
+            session = ReviewSession.open(path, None if changed else item.catalog_result)
+            session.changed = changed
+            view = session.state()
         except Exception as exc:
-            logger.exception("Review window failed")
+            logger.exception("Could not open the review")
             error = str(exc)
         with self._lock:
-            self.reviewing = None
+            if self._review_token is not token:
+                return None  # closed while it was loading
+            if not error:
+                self.session = session
+                return view
+        self.close_review(changed)
+        self.notify("تعذر فتح المراجعة / Could not open the review", details=error)
+        return None
+
+    def close_review(self, changed: bool = False) -> None:
+        with self._lock:
+            path, session = self.reviewing, self.session
+            self.reviewing = self.session = self._review_token = None
+            if path is None:
+                return
             self.status = ""
             item = self._find(path)
-            if item is not None:
+            if item is not None and (changed or item.catalog_result is None or (session is not None and session.changed)):
                 self._reset(item)
-                if reviewed != path:
-                    self._point_to(item, reviewed)
                 self._files_changed()
-                # Corrections are saved on disk by the review window; reading the file applies them
-                self._inspect([item.path])
+                # Corrections are already saved on disk; reading the file again applies them
+                self._inspect([path])
         self.changed()
-        if error:
-            self.notify("تعذر إكمال المراجعة / Review did not finish", details=error)
+
+    def replace_reviewed(self, new_path: str) -> Optional[dict]:
+        """Continues the review with a clearer copy of the same catalog."""
+        with self._lock:
+            old_path, new_path = self.reviewing, _norm(new_path)
+            if old_path is None or new_path == old_path:
+                return None
+            self.reviewing = self.session = self._review_token = None
+            global_catalog_cache.remove(old_path)
+            item = self._find(old_path)
+            if item is not None:
+                self._point_to(item, new_path)
+            self._requests.pop(new_path, None)
+            self._files_changed()
+        return self.review(new_path, changed=True)
 
     def _point_to(self, item, path: str) -> None:
         from app_gui import FileItem
@@ -796,8 +792,51 @@ class Api:
     def refresh_catalog(self, path):
         self._app.refresh(path)
 
-    def review_catalog(self, path, theme="system"):
-        self._app.review(path, theme)
+    def review_catalog(self, path):
+        return self._app.review(path)
+
+    def close_review(self):
+        self._app.close_review()
+
+    def replace_reviewed(self):
+        for new_path in self._dialog("open"):
+            return self._app.replace_reviewed(new_path)
+
+    def _session(self) -> ReviewSession:
+        session = self._app.session
+        if session is None:
+            raise RuntimeError("المراجعة مغلقة / The review is closed")
+        return session
+
+    def review_issue(self, source_id):
+        return self._session().issue(source_id)
+
+    def review_page(self, page, source_id=""):
+        return self._session().page(page, source_id)
+
+    def review_validate(self, fields):
+        return self._session().validate(fields)
+
+    def review_save(self, source_id, page, fields, box=None, answers=None):
+        return self._session().save(source_id, page, fields, box, answers)
+
+    def review_exclude(self, source_id):
+        return self._session().exclude(source_id)
+
+    def review_revert(self, source_id):
+        return self._session().revert(source_id)
+
+    def review_reset(self):
+        return self._session().reset()
+
+    def review_preview_mapping(self, table, columns):
+        return self._session().preview_mapping(table, columns)
+
+    def review_apply_mapping(self, table, columns):
+        return self._session().apply_mapping(table, columns)
+
+    def review_read_box(self, source_id, page, box=None):
+        return self._session().read_box(source_id, page, box)
 
     def replace_catalog(self, path):
         for new_path in self._dialog("open"):
@@ -855,6 +894,24 @@ def fits_screen(width: int, height: int) -> bool:
     user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # SPI_GETWORKAREA
     scale = user32.GetDpiForSystem() / 96
     return area.right - area.left >= width * scale and area.bottom - area.top >= height * scale
+
+
+def page_port() -> int:
+    """The local port for the page: always the same one, so that the saved theme is found again, if it is free.
+
+    When another program or a second copy of this one holds it, the window would load that program's page.
+    """
+    import socket
+
+    for port in (PAGE_PORT, 0):  # 0: any free port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                return probe.getsockname()[1]
+            except OSError:
+                continue
+    raise OSError("No free local port")
 
 
 def create_window(api: Api, **options):
@@ -931,7 +988,7 @@ def main() -> None:
     api._app.watch_updates()
     profile = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "EgyptianPharmaOptimizer", "webview")
     try:
-        webview.start(gui="edgechromium", private_mode=False, storage_path=profile)
+        webview.start(gui="edgechromium", private_mode=False, storage_path=profile, http_port=page_port())
     finally:
         _shutdown_child_workers()
 

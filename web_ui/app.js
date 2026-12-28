@@ -36,9 +36,10 @@
   let state = null;
   let filterQuery = "";
   let themeMode = "system";
-  let openView = null; // "gate", "search", "items", "update", "notice" or "confirm"
+  let openView = null; // "gate", "search", "items", "update", "notice", "confirm", "ask" or "mapping"
   let refreshSearch = null;
   let toastTimer = null;
+  let answerQuestion = null; // resolves the open question, if any
 
   const $ = (id) => document.getElementById(id);
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -130,7 +131,7 @@
     let text = state.reason;
     if (state.running) [kind, text] = ["busy", "Optimizing… • جاري التحسين والتوزيع"];
     else if (state.waiting) [kind, text] = ["busy", "Reading catalogs… • جاري قراءة الكتالوجات"];
-    else if (state.reviewing) [kind, text] = ["busy", "Review window open • نافذة المراجعة مفتوحة"];
+    else if (state.reviewing) [kind, text] = ["busy", "Reviewing • المراجعة مفتوحة"];
     else if (!state.canRun) kind = "warn";
     else if (partial) [kind, text] = ["warn", `Ready (${partial} need review) • جاهز مع ملاحظات`];
     $("sidebar-status-dot").className = "status-dot" + (kind === "ready" ? "" : ` status-dot--${kind}`);
@@ -166,7 +167,7 @@
     const actions = [];
     if (f.category === "catalog" && f.state !== "inspecting") {
       if (f.state !== "ready") {
-        actions.push(button("review", "btn--warning", ICONS.wrench, "Review &amp; Fix • مراجعة", "Open the review window"));
+        actions.push(button("review", "btn--warning", ICONS.wrench, "Review &amp; Fix • مراجعة", "مراجعة الصفوف وتصحيحها"));
       }
       if (f.itemCount) {
         actions.push(button("view-items", "btn--tint", ICONS.eye, "Items &amp; Discounts", "عرض الأصناف والخصومات"));
@@ -235,7 +236,28 @@
   }
 
   // ---- Dialogs -------------------------------------------------------------
+  function settleQuestion(answer) {
+    const answered = answerQuestion;
+    answerQuestion = null;
+    if (answered) answered(answer);
+  }
+
+  /** Asks a yes/no question. Resolves to true, false, or null when the dialog is dismissed. */
+  function ask({ title, text, yes, no, style = "btn--primary" }) {
+    openModal("ask", title,
+      `<p class="modal-text modal-text--lines" dir="auto">${escapeHtml(text)}</p>`,
+      `<button type="button" class="btn btn--secondary" id="ask-no-btn">${escapeHtml(no)}</button>
+       <button type="button" class="btn ${style}" id="ask-yes-btn">${escapeHtml(yes)}</button>`);
+    const answer = new Promise((resolve) => { answerQuestion = resolve; });
+    const reply = (value) => () => { settleQuestion(value); closeModal(); };
+    $("ask-no-btn").addEventListener("click", reply(false));
+    $("ask-yes-btn").addEventListener("click", reply(true));
+    $("ask-no-btn").focus();
+    return answer;
+  }
+
   function openModal(view, title, body, footer) {
+    settleQuestion(null);
     openView = view;
     $("modal-title").textContent = title;
     $("modal-body").innerHTML = body;
@@ -244,6 +266,7 @@
   }
 
   function closeModal() {
+    settleQuestion(null);
     openView = null;
     $("modal-backdrop").hidden = true;
   }
@@ -394,6 +417,7 @@
 
   // ---- Messages from Python ------------------------------------------------
   window.PharmaUI = {
+    isReviewing: () => Boolean(state && state.reviewing),
     receive(event, payload) {
       if (event === "state") render(payload);
       // A toast would hide the technical details, and must not replace an open dialog
@@ -401,6 +425,8 @@
       else showToast(payload.title ? `${payload.title}: ${payload.message}` : payload.message);
     }
   };
+
+  const review = window.createReview({ $, call, ask, escapeHtml, showToast, openModal, closeModal });
 
   // ---- Events --------------------------------------------------------------
   const onClick = (id, handler) => $(id).addEventListener("click", handler);
@@ -429,7 +455,7 @@
     if (!file) return;
     if (button.dataset.action === "remove") call("remove_file", file.id);
     if (button.dataset.action === "refresh") call("refresh_catalog", file.id);
-    if (button.dataset.action === "review") call("review_catalog", file.id, themeMode);
+    if (button.dataset.action === "review") review.open(file.id);
     if (button.dataset.action === "view-items") openItems(file);
   });
   $("file-list-scroll").addEventListener("change", (e) => {
@@ -442,7 +468,7 @@
     const button = e.target.closest("[data-gate]");
     if (!button) return;
     const path = button.closest("[data-id]").dataset.id;
-    if (button.dataset.gate === "review") call("review_catalog", path, themeMode);
+    if (button.dataset.gate === "review") review.open(path);
     else call("replace_catalog", path);
   });
   document.addEventListener("keydown", (e) => {
@@ -465,6 +491,7 @@
   const start = async () => {
     const first = await call("get_state");
     if (first) render(first);
+    if (first && first.reviewing) call("close_review"); // the page was reloaded during a review
   };
   if (window.pywebview && window.pywebview.api) start();
   else window.addEventListener("pywebviewready", start);

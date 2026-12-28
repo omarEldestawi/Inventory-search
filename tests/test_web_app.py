@@ -179,13 +179,24 @@ def test_output_folder_must_be_writable(app, page):
     assert app.output_dir == before and page.notices
 
 
+def test_page_does_not_share_a_port_with_another_program(monkeypatch):
+    import socket
+
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        monkeypatch.setattr(web_app, "PAGE_PORT", other.getsockname()[1])
+        assert web_app.page_port() != web_app.PAGE_PORT
+    assert web_app.page_port() == web_app.PAGE_PORT
+
+
 def test_page_calls_only_existing_api_methods():
-    script = (ROOT / "web_ui" / "app.js").read_text(encoding="utf-8")
-    called = set(re.findall(r'call\("(\w+)"', script))
+    script = "".join((ROOT / "web_ui" / name).read_text(encoding="utf-8") for name in ("app.js", "review.js"))
+    called = set(re.findall(r'(?:call|change)\("(\w+)"', script))
     assert called and all(callable(getattr(web_app.Api, name, None)) for name in called)
 
 
 def test_page_is_offline_and_has_no_sample_data():
-    page_files = [(ROOT / "web_ui" / name).read_text(encoding="utf-8") for name in ("index.html", "app.js", "styles.css")]
+    page_files = [(ROOT / "web_ui" / name).read_text(encoding="utf-8") for name in ("index.html", "app.js", "styles.css", "review.js")]
     assert not any(re.search(r"https?://|@import", text) for text in page_files)
     assert not any(word in page_files[1] for word in ("SAMPLE_ITEMS", "simulate", "INITIAL_FILES"))

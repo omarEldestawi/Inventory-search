@@ -249,6 +249,79 @@
   </div>
 
   <!-- Reusable Glass Modal -->
+  <!-- Review & Fix (review.js) -->
+  <section id="review-view" class="review-view" hidden role="dialog" aria-modal="true" aria-labelledby="review-title">
+    <header class="review-header glass-panel">
+      <div class="review-heading">
+        <h2 id="review-title" class="section-title" dir="auto">Review &amp; Fix</h2>
+        <div id="review-chips" class="review-chips"></div>
+      </div>
+      <div class="review-header-actions">
+        <button type="button" id="review-mapping-btn" class="btn btn--secondary btn--sm" data-review-action>Column mapping • الأعمدة</button>
+        <button type="button" id="review-replace-btn" class="btn btn--secondary btn--sm" data-review-action title="Continue with a clearer copy of this catalog">Clearer file • ملف أوضح</button>
+        <button type="button" id="review-reset-btn" class="btn btn--danger-ghost btn--sm" data-review-action>Undo all • إلغاء الكل</button>
+        <button type="button" id="review-done-btn" class="btn btn--primary">Done • إنهاء</button>
+      </div>
+    </header>
+
+    <div id="review-loading" class="review-loading glass-panel" role="status">
+      <span class="spinner" aria-hidden="true"></span><span id="review-loading-text"></span>
+    </div>
+
+    <div id="review-body" class="review-body" hidden>
+      <section class="review-pane glass-panel" aria-label="Catalog page">
+        <div class="review-toolbar">
+          <button type="button" id="review-prev-btn" class="btn btn--secondary btn--sm" aria-label="Previous page">‹ Prev</button>
+          <span id="review-page-number" class="mono" aria-live="polite"></span>
+          <button type="button" id="review-next-btn" class="btn btn--secondary btn--sm" aria-label="Next page">Next ›</button>
+          <span class="review-toolbar-hint" dir="auto">ارسم مستطيلاً لقراءته / Draw a box to read it</span>
+          <button type="button" id="review-zoom-out-btn" class="btn btn--icon" aria-label="Zoom out">−</button>
+          <button type="button" id="review-zoom-in-btn" class="btn btn--icon" aria-label="Zoom in">+</button>
+        </div>
+        <div id="review-scroll" class="review-scroll">
+          <div id="review-page" class="review-page">
+            <img id="review-image" alt="Catalog page" draggable="false">
+            <div id="review-row-box" class="review-box" hidden></div>
+            <div id="review-drawn-box" class="review-box review-box--drawn" hidden></div>
+          </div>
+          <p id="review-no-page" class="review-empty" dir="auto" hidden>لا توجد معاينة لملفات Excel / Excel files have no page preview</p>
+        </div>
+      </section>
+
+      <section class="review-pane glass-panel" aria-label="Rows to review">
+        <select id="review-filter" class="select-pill" aria-label="Rows shown">
+          <option value="open"></option>
+          <option value="all"></option>
+        </select>
+        <div id="review-list" class="review-list"></div>
+        <form id="review-form" class="review-form" autocomplete="off" hidden>
+          <p id="review-explanation" class="review-explanation"></p>
+          <p id="review-region-hint" class="review-explanation" hidden><bdi>ارسم مستطيلاً حول صف واحد على الصفحة، ثم اكتب بياناته واحفظ.</bdi><br>Draw a box around one row on the page, then enter its details and save.</p>
+          <canvas id="review-crop" class="review-crop" hidden></canvas>
+          <p class="review-cells"><span>Read as • المقروء:</span> <bdi id="review-cells"></bdi></p>
+          <div class="review-fields">
+            <label class="review-field--name">Medicine • اسم الصنف<input id="review-name" class="text-input" type="text" dir="auto"></label>
+            <label>Price • السعر<input id="review-price" class="text-input mono" type="text" inputmode="decimal"></label>
+            <label>Discount % • الخصم<input id="review-discount" class="text-input mono" type="text" inputmode="decimal"></label>
+            <label>Stock • الحالة<select id="review-stock" class="text-input"><option value="1">Available • متوفر</option><option value="0">Out • غير متوفر</option></select></label>
+          </div>
+          <p id="review-check" class="review-check" role="status"></p>
+          <div id="review-suggestion" class="review-suggestion" hidden>
+            <span id="review-suggestion-text" dir="auto" role="status"></span>
+            <button type="button" id="review-use-btn" class="btn btn--tint btn--sm" data-review-action>Fill empty fields • ملء الفارغ</button>
+          </div>
+          <div class="review-actions">
+            <button type="submit" id="review-save-btn" class="btn btn--success" data-review-action>Save • حفظ</button>
+            <button type="button" id="review-exclude-btn" class="btn btn--warning btn--sm" data-review-action title="Keep this row out of orders">Exclude • استبعاد</button>
+            <button type="button" id="review-skip-btn" class="btn btn--secondary btn--sm" data-review-action>Skip • تخطي</button>
+            <button type="button" id="review-revert-btn" class="btn btn--secondary btn--sm" data-review-action title="Undo this row's correction">Undo • تراجع</button>
+            <button type="button" id="review-read-btn" class="btn btn--tint btn--sm" data-review-action title="Read the drawn box, or the selected row, with OCR">Read box • قراءة</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </section>
+
   <div id="modal-backdrop" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-dialog">
       <header class="modal-header">
@@ -264,6 +337,7 @@
 
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
+  <script src="./review.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
