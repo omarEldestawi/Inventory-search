@@ -63,6 +63,19 @@
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  /** A file name whose extension stays on the right, also after an Arabic name. */
+  function fileName(name) {
+    const at = name.lastIndexOf(".");
+    const [stem, extension] = at > 0 ? [name.slice(0, at), name.slice(at)] : [name, ""];
+    return `<span class="file-stem" dir="auto">${escapeHtml(stem)}</span><span>${escapeHtml(extension)}</span>`;
+  }
+
+  /** The same for places that take plain text. */
+  function plainFileName(name) {
+    const at = name.lastIndexOf(".");
+    return at > 0 ? `\u2068${name.slice(0, at)}\u2069\u200e${name.slice(at)}` : `\u2068${name}\u2069`;
+  }
+
   function formatBytes(bytes) {
     if (!bytes) return "";
     if (bytes < 1024) return `${bytes} B`;
@@ -182,7 +195,7 @@
           <span class="badge badge--${badge}">${isAvg ? "AVG" : escapeHtml(f.ext.toUpperCase())}</span>
           <div class="file-info">
             <div class="file-name-row">
-              <h3 class="file-name" dir="auto" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</h3>
+              <h3 class="file-name" dir="ltr" title="${escapeHtml(f.path)}">${fileName(f.name)}</h3>
               <span class="file-size mono">${formatBytes(f.sizeBytes)}</span>
             </div>
             <span class="file-status file-status--${kind}" title="${escapeHtml(f.note)}">${status}</span>
@@ -228,9 +241,8 @@
     $("kpi-outofstock").textContent = k.outOfStock.toLocaleString("en-US");
     $("kpi-discount").textContent = `${k.avgDiscount.toFixed(1)}%`;
     $("kpi-savings").textContent = money(k.totalSavings);
-    const list = k.warehouses.map((w) => `${w.name}: ${w.count} (${money(w.value)})`).join(" | ");
-    $("warehouses-status").textContent = `المخازن الموزع عليها: ${list || "لا توجد بعد"}`;
-    $("warehouses-status").title = list;
+    $("warehouses-btn").hidden = !k.warehouses.length;
+    $("warehouses-btn").textContent = `Suppliers (${k.warehouses.length}) • المخازن الموزع عليها`;
     $("open-report-btn").disabled = !state.hasReport;
     $("open-folder-btn").disabled = !state.hasReport;
   }
@@ -279,7 +291,18 @@
 
   function openNotice(notice) {
     const details = notice.details ? `<pre class="error-details" dir="ltr">${escapeHtml(notice.details)}</pre>` : "";
-    openModal("notice", notice.title || "تنبيه / Notice", `<p class="modal-text" dir="auto">${escapeHtml(notice.message)}</p>${details}`);
+    openModal("notice", notice.title || "تنبيه / Notice", `<p class="modal-text modal-text--lines">${escapeHtml(notice.message)}</p>${details}`);
+  }
+
+  function openWarehouses() {
+    const rows = [...state.kpis.warehouses].sort((a, b) => b.value - a.value);
+    openModal("warehouses", "Suppliers in this order • المخازن الموزع عليها", `
+      <table class="data-table">
+        <thead><tr><th>المخزن / Supplier</th><th>الأصناف / Items</th><th>القيمة / Value</th></tr></thead>
+        <tbody>${rows.map((w) => `
+          <tr><td dir="auto">${escapeHtml(w.name)}</td><td class="mono">${w.count}</td><td class="mono">${money(w.value)}</td></tr>`).join("")}
+        </tbody>
+      </table>`);
   }
 
   function openGate() {
@@ -287,7 +310,7 @@
     const blocked = rows.some((r) => r.accepted === 0);
     const body = rows.map((r) => `
       <tr>
-        <td dir="auto" title="${escapeHtml(r.summary)}">${escapeHtml(r.name)}</td>
+        <td dir="ltr" title="${escapeHtml(r.summary)}">${escapeHtml(plainFileName(r.name))}</td>
         <td class="mono${r.accepted ? "" : " text-error"}">${r.accepted}</td>
         <td class="mono">${r.issues}</td>
         <td class="mono">${r.unmapped}</td>
@@ -362,7 +385,7 @@
   }
 
   async function openItems(file) {
-    const title = `Items & Discounts • ${file.name}`;
+    const title = `Items & Discounts • ${plainFileName(file.name)}`;
     openModal("items", title, '<p class="modal-text">⏳ Loading… • جاري التحميل</p>');
     const result = await call("get_items", file.id);
     if (!result || openView !== "items" || $("modal-title").textContent !== title) return;
@@ -426,7 +449,7 @@
     }
   };
 
-  const review = window.createReview({ $, call, ask, escapeHtml, showToast, openModal, closeModal });
+  const review = window.createReview({ $, call, ask, escapeHtml, fileName, showToast, openModal, closeModal });
 
   // ---- Events --------------------------------------------------------------
   const onClick = (id, handler) => $(id).addEventListener("click", handler);
@@ -437,6 +460,7 @@
   onClick("run-optimization-btn", () => call("run_optimization"));
   onClick("open-report-btn", () => call("open_report"));
   onClick("open-folder-btn", () => call("open_folder"));
+  onClick("warehouses-btn", openWarehouses);
   onClick("sidebar-search-btn", openSearch);
   onClick("toolbar-search-btn", openSearch);
   onClick("sidebar-update-btn", () => state && openUpdateWizard());
@@ -472,7 +496,9 @@
     else call("replace_catalog", path);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && openView) dismissModal();
+    if (e.key !== "Escape" || e.repeat) return;
+    if (openView) dismissModal();
+    else if (!e.target.closest("select")) review.done();
   });
 
   // Python receives the dropped files with their full paths; the page only shows the target

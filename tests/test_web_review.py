@@ -224,3 +224,76 @@ def test_column_mapping_keeps_readable_names_and_rejects_a_price_as_discount(pdf
     session.apply_mapping(1, COLUMNS)
     frame = session.result.dataframe
     assert frame["item_name"].tolist() == ["هاي بيوتك 1 جم"] and not frame["stock_status"].iloc[0]
+
+
+def test_column_mapping_fills_only_rows_that_need_review(pdf):
+    from src.catalog_diagnostics import GroupDiagnostics, PageDiagnostics, RowDiagnostic
+
+    cells = [["15", "30", "كونجستال اقراص"], ["20", "40", "بانادول اقراص"], ["25", "50", "بروفين اقراص"], ["10", "60", "اوجمنتين اقراص"]]
+
+    def base():
+        result = base_result(pdf)
+        result.review_issues = []
+        result.dataframe = pd.DataFrame([{
+            **result.dataframe.iloc[0].to_dict(), "item_name": name, "normalized_name": name,
+            "base_price": float(price), "discount_rate": float(rate) / 100,
+        } for rate, price, name in cells[:3]])
+        result.diagnostics.pages = [PageDiagnostics(page=1, groups=[GroupDiagnostics(group=0, strategy="table", rows=[
+            RowDiagnostic(page=1, table=1, group=0, row=n, raw_cells=row, outcome="accepted" if n < 3 else "rejected")
+            for n, row in enumerate(cells)
+        ])])]
+        return result
+
+    session = ReviewSession(pdf, base())
+    before = session.result.dataframe.copy()
+    assert session.suggest_mapping(1) == {"base_price": 1, "discount_rate": 0, "item_name": 2}
+    assert session.preview_mapping(1, {"item_name": 2, "base_price": 1, "discount_rate": 0})["total"] == 1
+
+    # Two fields in one column, or no name column, is refused
+    for columns in ({"item_name": 1, "base_price": 1, "discount_rate": 0}, {"base_price": 1}):
+        assert session.preview_mapping(1, columns)["valid"] == 0
+        assert session.apply_mapping(1, columns)["error"] and not session.changed
+
+    # The price column chosen as the name: nothing is filled and nothing is lost
+    session.apply_mapping(1, {"item_name": 1, "base_price": 0})
+    pd.testing.assert_frame_equal(session.result.dataframe, before)
+
+    session.apply_mapping(1, {"item_name": 2, "base_price": 1, "discount_rate": 0})
+    for view in (session, ReviewSession(pdf, base())):  # also after a restart
+        frame = view.result.dataframe
+        pd.testing.assert_frame_equal(frame.iloc[:3], before)
+        assert (frame["item_name"].iloc[3], frame["base_price"].iloc[3]) == ("اوجمنتين اقراص", 60.0)
+
+    assert session.revert(session.state()["issues"][0]["id"])["state"]["unresolved"] == 1
+    assert ReviewSession(pdf, base()).state()["accepted"] == 3
+
+
+def test_extracted_text_is_shown_in_reading_order(pdf):
+    session = mapped_table(pdf, [["٢٠", "٥٠", "لﻮﺴﺒﻛ ﻢﺠﻣ ٢٠ ﻢﯿﻣوﺰﯾا"], ["١٠", "٢٠", "لﻮﺴﺒﻛ ﻢﺠﻣ ٤٠ ﻢﯿﻣوﺰﯾا"], ["١٠", "١٢٢٥٠", "ﻢﺠﻣ ٥ ﻭﺭﺎﺠﻧﻮﻣ"]])
+    shown = session.state()["issues"][2]["text"]
+    assert "مونجارو 5 مجم" in shown and "١٢٢٥٠" in shown
+
+
+@pytest.mark.parametrize("name", ["ملاحظات.txt", "تالف.pdf"])
+def test_unusable_clearer_file_keeps_the_catalog(app, pdf, tmp_path, monkeypatch, name):
+    notices = []
+    monkeypatch.setattr(app, "emit", lambda event, payload: event == "notice" and notices.append(payload))
+    app.review(pdf)
+    session = app.session
+
+    def unreadable(cls, path, known=None):
+        result = base_result(path)
+        result.review_issues, result.dataframe = [], result.dataframe.iloc[:0]
+        return cls(path, result)
+
+    monkeypatch.setattr(web_app.ReviewSession, "open", classmethod(unreadable))
+    bad = tmp_path / name
+    bad.write_text("not a catalog", encoding="utf-8")
+    assert app.replace_reviewed(str(bad)) is None
+    assert app.session is session and app.reviewing == pdf and app._find(pdf) and len(notices) == 1
+
+
+def test_column_mapping_leaves_a_high_price_for_confirmation(pdf):
+    session = mapped_table(pdf, [["10", "12250", "مونجارو 5 مجم"]])
+    preview = session.preview_mapping(1, {"item_name": 2, "base_price": 1, "discount_rate": 0})
+    assert preview["valid"] == 0 and "confirm" in preview["rows"][0]["error"]

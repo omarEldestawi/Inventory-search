@@ -2,7 +2,7 @@
 window.createReview = function (app) {
   "use strict";
 
-  const { $, call, ask, escapeHtml, showToast, openModal, closeModal } = app;
+  const { $, call, ask, escapeHtml, fileName, showToast, openModal, closeModal } = app;
 
   const STATUS = {
     open: ["warn", "Needs review • للمراجعة"],
@@ -60,6 +60,8 @@ window.createReview = function (app) {
     if (!next) return hide(); // Python has already explained why
     $("review-body").hidden = false;
     $("review-loading").hidden = true;
+    page = 1;
+    drawnBox = null;
     setView(next);
     $("review-filter").value = next.unresolved ? "open" : "all";
     renderList();
@@ -90,7 +92,7 @@ window.createReview = function (app) {
   }
 
   async function done() {
-    if (busy || !(await mayDiscard())) return;
+    if (!isOpen || busy || !(await mayDiscard())) return;
     hide();
     call("close_review");
   }
@@ -109,7 +111,7 @@ window.createReview = function (app) {
   // ---- Catalog and list --------------------------------------------------------
   function setView(next) {
     view = next;
-    $("review-title").textContent = `Review & Fix • ${view.name}`;
+    $("review-title").innerHTML = `<span>Review &amp; Fix •&nbsp;</span>${fileName(view.name)}`;
     const chip = (kind, value, label) => `<span class="review-chip review-chip--${kind}"><strong class="mono">${value}</strong> ${label}</span>`;
     $("review-chips").innerHTML =
       chip("ready", view.accepted, "accepted • معتمد") +
@@ -451,20 +453,22 @@ window.createReview = function (app) {
 
   // ---- Column mapping ----------------------------------------------------------------------------
   async function openMapping() {
-    if (!(await mayDiscard())) return;
+    if (busy || !(await mayDiscard())) return;
     const table = row ? row.table : 0;
+    const known = (await call("review_suggest_mapping", table)) || {};
+    if (!isOpen) return;
     openModal("mapping", `Column mapping, table ${table} • خريطة الأعمدة`, `
-      <p class="modal-hint" dir="auto">حدد رقم العمود لكل حقل (الأول هو 0). يُطبق على كل صفوف هذا الجدول في كل الصفحات، بما فيها المعتمدة سابقاً.<br>Enter each field's column number (the first is 0). This applies to every row of this table on all pages, including accepted rows.</p>
-      <div class="review-columns">${COLUMNS.map(([key, label], index) => `
-        <label>${label}<input class="text-input mono" type="number" min="0" data-column="${key}" value="${index}"></label>`).join("")}
+      <p class="modal-hint"><bdi>حدد رقم العمود لكل حقل (الأول هو 0). تُملأ فقط الصفوف التي تحتاج مراجعة في هذا الجدول، ولا تتغير الأصناف المعتمدة.</bdi><br>Enter each field's column number (the first is 0). Only rows of this table that need review are filled. Accepted items never change.</p>
+      <div class="review-columns">${COLUMNS.map(([key, label]) => `
+        <label>${label}<input class="text-input mono" type="number" min="0" data-column="${key}" value="${known[key] ?? ""}"></label>`).join("")}
       </div>
       <span id="mapping-summary" class="modal-hint" role="status"></span>
       <table class="data-table">
-        <thead><tr><th>Row</th><th>الصنف / Medicine</th><th>السعر / Price</th><th>الخصم / Discount</th><th>صالح / Valid</th></tr></thead>
+        <thead><tr><th>Row</th><th>Medicine • الصنف</th><th>Price • السعر</th><th>Discount • الخصم</th><th>Valid • صالح</th></tr></thead>
         <tbody id="mapping-rows"></tbody>
       </table>`,
       `<button type="button" class="btn btn--secondary" data-close-modal>Cancel • إلغاء</button>
-       <button type="button" class="btn btn--primary" id="mapping-apply-btn" disabled>Apply to table • تطبيق على الجدول</button>`);
+       <button type="button" class="btn btn--primary" id="mapping-apply-btn" disabled>Fill rows • ملء الصفوف</button>`);
     const inputs = [...$("modal-body").querySelectorAll("[data-column]")];
     const apply = $("mapping-apply-btn");
     let latest = 0;
@@ -478,13 +482,20 @@ window.createReview = function (app) {
       if (!result || request !== latest || !apply.isConnected) return;
       shown = { columns, result };
       apply.disabled = result.valid === 0;
-      $("mapping-summary").innerHTML = `${result.valid} of ${result.total} rows are valid, ${result.previously} already accepted` +
-        (result.total > result.rows.length ? ` (first ${result.rows.length} shown)` : "") +
-        ` • <bdi>الصالح ${result.valid} من ${result.total}، والمعتمد سابقاً ${result.previously}</bdi>`;
+      const summary = $("mapping-summary");
+      summary.className = result.error ? "review-check text-error" : "modal-hint";
+      if (result.error) bilingual(summary, result.error, " / ");
+      else {
+        summary.innerHTML = `${result.valid} of ${result.total} rows can be filled` +
+          (result.total > result.rows.length ? ` (first ${result.rows.length} shown)` : "") +
+          ` • <bdi>يمكن ملء ${result.valid} من ${result.total}</bdi>`;
+      }
       $("mapping-rows").innerHTML = result.rows.map((r) => `
-        <tr><td class="mono">${escapeHtml(r.id)}${r.was ? " ✓" : ""}</td><td dir="auto">${escapeHtml(r.name)}</td>
+        <tr><td class="mono">${escapeHtml(r.id)}</td><td dir="auto">${escapeHtml(r.name)}</td>
         <td class="mono">${r.price === null ? "-" : r.price}</td><td class="mono">${r.discount === null ? "-" : `${r.discount}%`}</td>
-        <td class="${r.error ? "text-error" : "text-success"}">${escapeHtml(r.error || "✓")}</td></tr>`).join("");
+        <td class="mapping-check ${r.error ? "text-error" : "text-success"}"></td></tr>`).join("");
+      const checks = $("mapping-rows").querySelectorAll(".mapping-check");
+      result.rows.forEach((r, index) => bilingual(checks[index], r.error || "✓", "<br>"));
     };
     let timer = null;
     for (const input of inputs) {
@@ -500,9 +511,9 @@ window.createReview = function (app) {
       if (!shown) return;
       const { columns, result } = shown;
       const answer = await ask({
-        title: "Apply column mapping • تطبيق خريطة الأعمدة",
-        text: `سيُعاد تحويل ${result.total} صف، منها ${result.previously} معتمد سابقاً.\nThis converts ${result.total} rows again, including ${result.previously} already accepted.`,
-        yes: "Apply • تطبيق", no: "Cancel • إلغاء"
+        title: "Fill rows from columns • ملء الصفوف من الأعمدة",
+        text: `سيتم ملء ${result.valid} صف يحتاج مراجعة. لن تتغير الأصناف المعتمدة.\nThis fills ${result.valid} rows that need review. Accepted items do not change.`,
+        yes: "Fill • ملء", no: "Cancel • إلغاء"
       });
       if (!answer) return;
       const changed = await change("review_apply_mapping", table, columns);
@@ -536,5 +547,5 @@ window.createReview = function (app) {
   $("review-page").addEventListener("pointerdown", startDrawing);
   setZoom(0);
 
-  return { open };
+  return { open, done };
 };

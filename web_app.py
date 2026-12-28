@@ -334,7 +334,7 @@ class WebAppController:
                     self._inspected(path, sequence, None, str(exc) or "PDF reader stopped")
 
     def _inspected(self, path: str, sequence: int, result, error: Optional[str]) -> None:
-        warning = None
+        warning, details = None, ""
         current = result is not None and (
             result.fingerprint is None or validate_cached_catalog(result, path) is not None
         )
@@ -355,7 +355,14 @@ class WebAppController:
                 item.catalog_result = None
                 item.item_count = 0
                 item.diagnostic_status = "failed"
-                item.diagnostic_summary = warning = reason or "No catalog result"
+                item.diagnostic_summary = reason = _readable(reason or "No catalog result")
+                if any("\u0621" <= letter <= "\u064a" for letter in reason):
+                    warning = reason  # already explained in Arabic
+                else:
+                    warning, details = (
+                        "تعذرت قراءة هذا الملف. قد يكون تالفاً أو من نوع آخر.\n"
+                        "This file could not be read. It may be damaged or of another type."
+                    ), reason
                 self.waiting = False
             else:
                 item.acknowledged_token = None
@@ -373,7 +380,7 @@ class WebAppController:
                 self.waiting = False
         self.changed()
         if warning:
-            self.notify(warning, title=os.path.basename(path))
+            self.notify(warning, title=os.path.basename(path), details=details)
         if resume:
             self.run()
 
@@ -491,19 +498,45 @@ class WebAppController:
         self.changed()
 
     def replace_reviewed(self, new_path: str) -> Optional[dict]:
-        """Continues the review with a clearer copy of the same catalog."""
+        """Continues the review with a clearer copy of the same catalog. The old one stays if the new one is unusable."""
         with self._lock:
-            old_path, new_path = self.reviewing, _norm(new_path)
+            old_path, new_path, token = self.reviewing, _norm(new_path), self._review_token
             if old_path is None or new_path == old_path:
                 return None
-            self.reviewing = self.session = self._review_token = None
+        error = "" if self._is_catalog_file(new_path) else "Not a PDF, Excel or CSV file"
+        if not error:
+            try:
+                session = ReviewSession.open(new_path)
+                if session.result.dataframe.empty and not session.result.review_issues:
+                    error = "; ".join(session.result.diagnostics.errors) or "No medicines were found in it"
+            except Exception as exc:
+                logger.exception("Could not read the replacement catalog")
+                error = str(exc)
+        if error:
+            self.notify(
+                "لا يمكن استخدام هذا الملف، وبقي الكتالوج الحالي كما هو.\n"
+                "This file cannot be used. The current catalog was kept.",
+                title=os.path.basename(new_path), details=_readable(error),
+            )
+            return None
+        session.changed = True
+        with self._lock:
+            if self._review_token is not token:
+                return None  # closed while the file was being read
             global_catalog_cache.remove(old_path)
             item = self._find(old_path)
             if item is not None:
                 self._point_to(item, new_path)
             self._requests.pop(new_path, None)
+            self.reviewing, self.session = new_path, session
+            self.status = f"المراجعة مفتوحة / Reviewing: {os.path.basename(new_path)}"
             self._files_changed()
-        return self.review(new_path, changed=True)
+        self.changed()
+        return session.state()
+
+    @staticmethod
+    def _is_catalog_file(path: str) -> bool:
+        return os.path.splitext(path)[1].lower() in SUPPORTED_EXTENSIONS
 
     def _point_to(self, item, path: str) -> None:
         from app_gui import FileItem
@@ -519,6 +552,9 @@ class WebAppController:
         with self._lock:
             item = self._find(old_path)
             if item is None or not self._editable() or _norm(new_path) == old_path:
+                return
+            if not self._is_catalog_file(new_path):
+                self.notify("اختر ملف PDF أو Excel أو CSV / Choose a PDF, Excel or CSV file", title=os.path.basename(new_path))
                 return
             global_catalog_cache.remove(old_path)
             self._requests.pop(old_path, None)
@@ -832,6 +868,9 @@ class Api:
     def review_preview_mapping(self, table, columns):
         return self._session().preview_mapping(table, columns)
 
+    def review_suggest_mapping(self, table):
+        return self._session().suggest_mapping(table)
+
     def review_apply_mapping(self, table, columns):
         return self._session().apply_mapping(table, columns)
 
@@ -894,6 +933,23 @@ def fits_screen(width: int, height: int) -> bool:
     user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # SPI_GETWORKAREA
     scale = user32.GetDpiForSystem() / 96
     return area.right - area.left >= width * scale and area.bottom - area.top >= height * scale
+
+
+def _readable(error: str) -> str:
+    return error.replace("\\\\", "\\")  # paths quoted by a library show every backslash twice
+
+
+def _exit_now(app: "WebAppController") -> None:
+    """Ends the process. Unloading Python takes 5 to 30 s, in which the installer finds the app still running."""
+    bridge, session = app.bridge, app.session
+    if app.running and bridge is not None and bridge.worker_thread is not None:
+        bridge.worker_thread.join(timeout=10)  # it may be writing the report
+    if session is not None:
+        session._lock.acquire(timeout=5)  # a correction may be on its way to the disk
+    for child in multiprocessing.active_children():
+        child.terminate()
+    logging.shutdown()
+    os._exit(0)
 
 
 def page_port() -> int:
@@ -991,6 +1047,7 @@ def main() -> None:
         webview.start(gui="edgechromium", private_mode=False, storage_path=profile, http_port=page_port())
     finally:
         _shutdown_child_workers()
+    _exit_now(api._app)
 
 
 if __name__ == "__main__":

@@ -731,12 +731,11 @@ select:focus-visible {
   border: 1px solid var(--border);
   background: var(--glass-input);
   font-size: 12px;
-  transition: border-color var(--dur-fast) var(--ease-out), width var(--dur-med) var(--ease-out);
+  transition: border-color var(--dur-fast) var(--ease-out);
 }
 
 .search-filter input:focus {
   border-color: var(--primary);
-  width: 230px;
 }
 
 /* Queue Card */
@@ -917,6 +916,10 @@ select:focus-visible {
   white-space: nowrap;
   max-width: 100%;
 }
+/* The Arabic name is shortened; the extension stays visible on the right */
+.file-name:has(.file-stem) { display: flex; }
+.file-stem { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.file-stem ~ span { flex-shrink: 0; }
 
 .file-size {
   font-size: 11.5px;
@@ -1016,12 +1019,6 @@ select:focus-visible {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.kpi-warehouses {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--primary);
 }
 
 .kpi-grid {
@@ -1354,7 +1351,6 @@ select:focus-visible {
     padding: 10px 16px;
   }
   .kpi-header { gap: 2px 12px; }
-  .kpi-warehouses { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kpi-title-wrap .section-subtitle { display: none; }
   .kpi-footer { grid-column: 2; grid-row: 1; }
   .kpi-grid { grid-column: 1 / -1; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }

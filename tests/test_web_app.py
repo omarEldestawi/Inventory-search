@@ -200,3 +200,27 @@ def test_page_is_offline_and_has_no_sample_data():
     page_files = [(ROOT / "web_ui" / name).read_text(encoding="utf-8") for name in ("index.html", "app.js", "styles.css", "review.js")]
     assert not any(re.search(r"https?://|@import", text) for text in page_files)
     assert not any(word in page_files[1] for word in ("SAMPLE_ITEMS", "simulate", "INITIAL_FILES"))
+
+
+def test_unreadable_file_is_explained_in_both_languages(tmp_path):
+    notices = []
+    app = web_app.WebAppController(lambda event, payload: event == "notice" and notices.append(payload), output_dir=str(tmp_path))
+    path = tmp_path / "broken.pdf"
+    path.write_text("not a pdf")
+    app.add_paths([str(path)])
+    wait_for(lambda: notices)
+    assert "تعذرت" in notices[0]["message"] and "could not be read" in notices[0]["message"]
+    assert "\\\\" not in notices[0]["details"]
+
+
+def test_closing_ends_the_process_at_once(tmp_path):
+    import subprocess
+    import sys
+
+    code = (
+        "import atexit, types, web_app\n"
+        "atexit.register(lambda: print('slow unloading'))\n"
+        "web_app._exit_now(types.SimpleNamespace(bridge=None, session=None, running=False))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "slow unloading" not in done.stdout

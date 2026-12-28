@@ -11,6 +11,7 @@ import io
 import math
 import multiprocessing
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
@@ -20,7 +21,10 @@ import pymupdf
 from src.catalog_corrections import has_persisted_corrections, reset_corrections, wire_catalog_correction_service
 from src.catalog_diagnostics import explain_rejection_reason
 from src.catalog_reader import MAX_APPROVED_CATALOG_PRICE, MAX_AUTO_PDF_PRICE, validate_catalog_item
-from src.catalog_service import CatalogCorrectionService, extract_numeric, is_header_text, re_is_pure_num
+from src.catalog_service import (
+    ONLY_OPEN_ROWS, SKIPPED_ROWS, CatalogCorrectionService, extract_numeric, is_header_text, re_is_pure_num, read_cell_text,
+)
+from src.catalog_text import is_name_column_reversed
 from src.controller import global_catalog_cache
 from src.pipeline import validate_cached_catalog
 
@@ -54,13 +58,17 @@ def _finite(value: Any) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def _cells(issue) -> List[str]:
+def _has_arabic(text: str) -> bool:
+    return bool(re.search(r"[\u0621-\u064a\ufb50-\ufdff\ufe70-\ufefc]", text))
+
+
+def _cells(issue, column_reversed: bool = False) -> List[str]:
     cells = []
     for cell in issue.raw_cells or []:
         # A region holds whole rows
         parts = cell if isinstance(cell, (list, tuple)) else [cell]
         cells.append(" ".join(" ".join(str(part).split()) for part in parts if part is not None).strip())
-    return cells
+    return [read_cell_text(cell, column_reversed) if _has_arabic(cell) else cell for cell in cells]
 
 
 def _is_region(issue) -> bool:
@@ -95,6 +103,8 @@ class ReviewSession:
                 self.is_pdf = False
         self._lock = threading.RLock()
         self._pages: "OrderedDict[int, tuple]" = OrderedDict()
+        self._reversed: Dict[int, bool] = {}
+        self._texts: Dict[str, List[str]] = {}
 
     @classmethod
     def open(cls, path: str, known=None) -> "ReviewSession":
@@ -121,6 +131,22 @@ class ReviewSession:
             raise RuntimeError(error or "No catalog result")
         return cls(path, base)
 
+    def _all_rows(self):
+        diagnostics = self.result.diagnostics
+        return [row for page in (diagnostics.pages if diagnostics else []) for group in page.groups for row in group.rows]
+
+    def _read_cells(self, issue) -> List[str]:
+        """The row's cells with Arabic in reading order; the whole table settles the direction of unclear words."""
+        texts = self._texts.get(issue.source_id)
+        if texts is None:
+            table = issue.identity.table if issue.identity else 0
+            if table not in self._reversed:
+                sample = [str(cell) for row in self._all_rows() if row.table == table for cell in row.raw_cells
+                          if isinstance(cell, str) and _has_arabic(cell)][:200]
+                self._reversed[table] = is_name_column_reversed(sample)
+            texts = self._texts[issue.source_id] = _cells(issue, self._reversed[table])
+        return texts
+
     # ---- What the page shows -----------------------------------------------------------------------
     def state(self) -> dict:
         issues = self.result.review_issues
@@ -137,7 +163,7 @@ class ReviewSession:
                 "row": None if _is_region(issue) or not identity else str(identity.row),
                 "status": STATUS.get(issue.provenance, "fixed") if issue.resolved else "open",
                 "reason": code,
-                "text": " | ".join(text for text in _cells(issue) if text)[:120],
+                "text": " | ".join(text for text in self._read_cells(issue) if text)[:120],
             })
         resolved = [issue.provenance for issue in issues if issue.resolved]
         return {
@@ -170,7 +196,7 @@ class ReviewSession:
         reason = issue.rejection_reason or ""
         name = str(item.get("item_name") or "")
         if not name and issue.raw_cells and not _is_region(issue):
-            for text in _cells(issue):
+            for text in self._read_cells(issue):
                 if len(text) >= 2 and not re_is_pure_num(text) and not is_header_text(text):
                     name = text
                     break
@@ -183,7 +209,7 @@ class ReviewSession:
             "table": issue.identity.table if issue.identity else 0,
             "isRegion": _is_region(issue),
             "hasBox": bool(self._box(issue)),
-            "cells": _cells(issue),
+            "cells": self._read_cells(issue),
             "explanation": issue.plain_explanation,
             "name": name,
             "price": "" if price is None else f"{price:.10g}",
@@ -317,6 +343,10 @@ class ReviewSession:
         return self._change(self.service.exclude_row, source_id)
 
     def revert(self, source_id: str) -> dict:
+        if source_id not in self.service._field_corrections and source_id not in self.service._excluded_rows:
+            for mapping in self.service._table_mappings.values():  # the row was filled by a column mapping
+                if mapping.get(ONLY_OPEN_ROWS):
+                    mapping[SKIPPED_ROWS] = sorted({*mapping.get(SKIPPED_ROWS, ()), source_id})
         return self._change(self.service.revert_correction, source_id)
 
     def reset(self) -> dict:
@@ -342,32 +372,86 @@ class ReviewSession:
     def _mapping(columns: dict) -> Dict[str, int]:
         return {key: int(columns[key]) for key in FIELDS if str(columns.get(key, "")).strip().isdecimal()}
 
+    @staticmethod
+    def _mapping_error(mapping: Dict[str, int]) -> str:
+        if "item_name" not in mapping or "base_price" not in mapping:
+            return "حدد عمود الاسم وعمود السعر / Enter the name and price columns"
+        if len(set(mapping.values())) < len(mapping):
+            return "لا يمكن استخدام نفس العمود لحقلين / Two fields cannot use the same column"
+        return ""
+
+    def _fillable(self) -> set:
+        """Rows a mapping may fill: those the import rejected and nobody has corrected or excluded by hand."""
+        base = self.service._base_catalog_result
+        if base.review_issues:
+            rows = {i.source_id for i in base.review_issues if not i.resolved and not _is_region(i)}
+        else:
+            rows = {row.source_id for row in self._all_rows() if row.outcome != "accepted" and not row.is_region_issue}
+        return rows - set(self.service._field_corrections) - set(self.service._excluded_rows)
+
     def preview_mapping(self, table: int, columns: dict) -> dict:
-        records = self.service.preview_table_column_mapping(int(table), self._mapping(columns))
+        mapping = self._mapping(columns)
+        fillable = self._fillable()
+        records = [r for r in self.service.preview_table_column_mapping(int(table), mapping) if r["source_id"] in fillable]
+        error = self._mapping_error(mapping)
+        if not records:
+            error = "لا توجد صفوف للمراجعة في هذا الجدول / No rows need review in this table"
         rows = []
         for record in records[:MAX_PREVIEW_ROWS]:
             candidate = record["candidate"]
             rate = _finite(candidate.get("discount_rate"))
+            price = extract_numeric(candidate.get("base_price"))
+            problem = "" if record["valid"] else _explain_error(str(record["validation_error"] or ""))
+            if problem and "price" in record["validation_error"] and MAX_AUTO_PDF_PRICE <= (price or 0) <= MAX_APPROVED_CATALOG_PRICE:
+                problem = "سعر مرتفع: أكّده من الصف نفسه / High price: confirm it in the row itself"
             rows.append({
                 "id": record["source_id"],
-                "was": bool(record["was_previously_accepted"]),
                 "name": str(candidate.get("item_name") or ""),
-                "price": extract_numeric(candidate.get("base_price")),
+                "price": price,
                 "discount": None if rate is None else round(rate * 100, 2),
-                "error": "" if record["valid"] else str(record["validation_error"] or "invalid"),
+                "error": problem,
             })
-        return {
-            "rows": rows,
-            "total": len(records),
-            "valid": sum(bool(record["valid"]) for record in records),
-            "previously": sum(bool(record["was_previously_accepted"]) for record in records),
-        }
+        valid = 0 if error else sum(bool(record["valid"]) for record in records)
+        return {"rows": rows, "total": len(records), "valid": valid, "error": error}
 
     def apply_mapping(self, table: int, columns: dict) -> dict:
+        """Fills rows that still need review. Accepted items stay as they are, whatever the columns."""
         mapping = self._mapping(columns)
-        if not mapping:
-            return {"error": "حدد عموداً واحداً على الأقل / Enter at least one column"}
-        return self._change(self.service.apply_table_column_mapping, int(table), mapping)
+        error = self._mapping_error(mapping)
+        if error:
+            return {"error": error}
+        return self._change(self.service.apply_table_column_mapping, int(table), {**mapping, ONLY_OPEN_ROWS: True})
+
+    def suggest_mapping(self, table: int) -> dict:
+        """The columns that give the prices and discounts already accepted from this table; blank when unclear."""
+        frame = self.result.dataframe
+        known = {
+            (float(price), round(float(rate), 4))
+            for price, rate in zip(frame["base_price"], frame["discount_rate"]) if rate is not None and rate == rate
+        }
+        rows = [row.raw_cells for row in self._all_rows() if row.table == int(table) and row.outcome == "accepted"][:40]
+        width = min(max((len(row) for row in rows), default=0), 10)
+        best, columns = 0, {}
+        for price in range(width):
+            for rate in range(width):
+                if price == rate:
+                    continue
+                read = self.service._map_table_rows(rows, {"base_price": price, "discount_rate": rate})
+                score = sum(
+                    isinstance(c["discount_rate"], float)
+                    and (extract_numeric(c["base_price"]), round(c["discount_rate"], 4)) in known for c in read
+                )
+                if score > best:
+                    best, columns = score, {"base_price": price, "discount_rate": rate}
+        if best < max(3, len(rows) * 0.6):
+            return {}
+        letters = {
+            n: sum(len(re.findall(r"[^\W\d_]", str(row[n] or ""))) for row in rows if n < len(row))
+            for n in range(width) if n not in columns.values()
+        }
+        if letters and max(letters.values()):
+            columns["item_name"] = max(letters, key=letters.get)
+        return columns
 
     # ---- Reading a box with OCR ----------------------------------------------------------------------
     def read_box(self, source_id: str, page: int, box=None) -> dict:

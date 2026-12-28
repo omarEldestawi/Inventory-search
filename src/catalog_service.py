@@ -91,6 +91,10 @@ except ImportError:
 
 logger = logging.getLogger("CatalogCorrectionService")
 
+# Saved with a table's column mapping: fill only rows that still need review, except these ones
+ONLY_OPEN_ROWS = "_only_open_rows"
+SKIPPED_ROWS = "_skipped_rows"
+
 STANDARD_COLUMNS: List[str] = [
     "warehouse_name",
     "item_name",
@@ -596,13 +600,9 @@ class CatalogCorrectionService:
             name, discount = candidate.get("item_name"), candidate.get("discount_rate")
             if candidate.get("stock_status") is None:
                 candidate.pop("stock_status", None)  # no such column or a blank cell: available, as in the import
-            if isinstance(name, str) and (
-                column_reversed or is_arabic_text_reversed(name) or unicodedata.normalize("NFKC", name) != name
-            ):  # other names were already read by the import
-                forward = has_forward_pharma_word(name) and not is_arabic_text_reversed(name)
-                candidate["item_name"] = unreverse_catalog_text(
-                    name, force_reverse=True if column_reversed and not forward else None
-                ).strip()
+            if isinstance(name, str):
+                # A cell with no letters is a price or a code from a wrongly chosen column
+                candidate["item_name"] = read_cell_text(name, column_reversed) if re.search(r"[^\W\d_]", name) else None
             if isinstance(discount, str):
                 percent = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[%٪]?\s*", normalize_number_marks(discount))
                 if percent and float(percent.group(1)) <= 85:  # larger numbers are left for validation to reject
@@ -703,11 +703,17 @@ class CatalogCorrectionService:
                 seen_ids.add(sid)
 
         candidates = self._map_table_rows([raw_cells for _, raw_cells, _, _ in target_rows], mapping)
+        only_open = bool(mapping.get(ONLY_OPEN_ROWS))
+        skipped = mapping.get(SKIPPED_ROWS) or ()
         for (source_id, raw_cells, was_accepted, ident), candidate in zip(target_rows, candidates):
             if not raw_cells:
                 continue
 
             valid, err = validate_catalog_item(candidate)
+            if only_open:
+                issue = issues.get(source_id)
+                if not valid or issue is None or issue.resolved or issue.is_region_level or source_id in skipped:
+                    continue
 
             if valid:
                 row_dict = self._build_canonical_row(candidate)
@@ -986,6 +992,14 @@ class CatalogCorrectionService:
             )
 
         return updated_df, issues
+
+
+def read_cell_text(text: str, column_reversed: bool = False) -> str:
+    """A raw PDF cell as the import would read it: backwards Arabic is turned round."""
+    if not (column_reversed or is_arabic_text_reversed(text) or unicodedata.normalize("NFKC", text) != text):
+        return text  # already read by the import
+    forward = has_forward_pharma_word(text) and not is_arabic_text_reversed(text)
+    return unreverse_catalog_text(text, force_reverse=True if column_reversed and not forward else None).strip()
 
 
 def extract_numeric(val: Any) -> Optional[float]:
