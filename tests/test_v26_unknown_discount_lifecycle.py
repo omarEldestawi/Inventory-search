@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import unittest
 
-from src.allocator import MedicineAllocator
+from src.allocator import MedicineAllocator, evaluate_above_average_discounts
 from src.catalog_diagnostics import CatalogResult, ImportDiagnostics, FileFingerprint
 from src.controller import CatalogCache, validate_cached_catalog
 from src.pipeline import _build_consolidated_inventory
@@ -278,6 +278,55 @@ class TestUnknownDiscountLifecycle(unittest.TestCase):
             self.assertNotEqual(absent_row["حالة التوفر"], "عرض متاح ولكن الخصم غير مؤكد (مستبعد للأمان)")
 
             self.assertEqual(results["kpis"]["unverified_discount_items"], 1)
+
+    def test_allocator_directly_rejects_nan_only_offer_and_excludes_nan_from_po_sheets(self):
+        """
+        Directly validates MedicineAllocator defense-in-depth (even when called without
+        _build_consolidated_inventory):
+        1. An item whose only offers have NaN discount is routed to out_of_stock, never allocated.
+        2. When one warehouse has NaN discount and another has a verifiable discount,
+           per-warehouse allocated_orders excludes the NaN-discount warehouse.
+        3. evaluate_above_average_discounts safely ignores NaN discounts without raising.
+        """
+        inv_df = pd.DataFrame([
+            {"warehouse_name": "W_Alpha", "item_name": "SOLO NAN DRUG 50 MG 30 TAB", "base_price": 80.0, "discount_rate": np.nan, "stock_status": True},
+            {"warehouse_name": "W_Alpha", "item_name": "PANADOL EXTRA 24 TAB", "base_price": 35.0, "discount_rate": np.nan, "stock_status": True},
+            {"warehouse_name": "W_Beta", "item_name": "PANADOL EXTRA 24 TAB", "base_price": 35.0, "discount_rate": 0.15, "stock_status": True},
+        ])
+        inv_df["normalized_name"] = inv_df["item_name"]
+
+        allocator = MedicineAllocator(warehouse_inventory=inv_df, enable_ai=False)
+        order_df = pd.DataFrame([
+            {"requested_item": "SOLO NAN DRUG 50 MG 30 TAB", "quantity": 4},
+            {"requested_item": "PANADOL EXTRA 24 TAB", "quantity": 10},
+        ])
+        res = allocator.allocate_order(order_df)
+
+        master = res["master_comparison"]
+        oos = res["out_of_stock"]
+        allocated_orders = res["allocated_orders"]
+
+        # Only PANADOL EXTRA is allocated; SOLO NAN DRUG goes to out_of_stock
+        self.assertEqual(len(master), 1)
+        self.assertEqual(master.iloc[0]["المخزن الفائز"], "W_Beta")
+        self.assertTrue(pd.isna(master.iloc[0]["خصم W_Alpha"]))
+        self.assertEqual(len(oos), 1)
+        self.assertIn("SOLO NAN DRUG", oos.iloc[0]["اسم الصنف المطلوب"])
+
+        # Per-warehouse PO sheets must NEVER contain NaN discounts
+        self.assertNotIn("W_Alpha", allocated_orders)
+        self.assertIn("W_Beta", allocated_orders)
+        self.assertFalse(allocated_orders["W_Beta"]["نسبة الخصم %"].isna().any())
+
+        # evaluate_above_average_discounts must safely ignore NaN offers
+        avg_df = pd.DataFrame([
+            {"clean_name": "SOLO NAN DRUG 50 MG 30 TAB", "avg_discount_rate": 0.05},
+            {"clean_name": "PANADOL EXTRA 24 TAB", "avg_discount_rate": 0.10},
+        ])
+        above_df = evaluate_above_average_discounts(avg_df, allocator)
+        self.assertEqual(len(above_df), 1)
+        self.assertEqual(above_df.iloc[0]["المخزن الفائز"], "W_Beta")
+        self.assertEqual(above_df.iloc[0]["أعلى خصم متاح %"], 0.15)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ try:
         re_is_pure_num,
         extract_numeric,
     )
-    from src.catalog_reader import validate_catalog_item
+    from src.catalog_reader import MAX_APPROVED_CATALOG_PRICE, MAX_AUTO_PDF_PRICE, validate_catalog_item
     from src.pipeline import (
         run_procurement_pipeline,
         validate_cached_catalog,
@@ -102,7 +102,7 @@ except ImportError:
         re_is_pure_num,
         extract_numeric,
     )
-    from catalog_reader import validate_catalog_item
+    from catalog_reader import MAX_APPROVED_CATALOG_PRICE, MAX_AUTO_PDF_PRICE, validate_catalog_item
     from pipeline import (
         run_procurement_pipeline,
         PipelineExecutionError,
@@ -1424,15 +1424,18 @@ class CatalogReviewWindow(ctk.CTkToplevel):
             except ValueError:
                 discount = raw_disc
 
+        # "12,250" is 12250.0; text that is not a number is kept so validation can name it
+        price = extract_numeric(raw_price)
         candidate = {
             "warehouse_name": self.service.warehouse_name,
             "item_name": raw_name,
-            "base_price": raw_price if raw_price else None,
+            "base_price": price if price is not None else (raw_price or None),
             "discount_rate": discount,
             "stock_status": stock_val,
         }
 
-        valid, err = validate_catalog_item(candidate)
+        # High prices are valid here; _on_apply_correction asks the pharmacist to confirm them
+        valid, err = validate_catalog_item(candidate, allow_high_price=True)
         if valid:
             target_state = ("البيانات صالحة للاعتماد / Valid candidate item", COLOR_SUCCESS)
         else:
@@ -1667,6 +1670,24 @@ class CatalogReviewWindow(ctk.CTkToplevel):
                 candidate["discount_rate"] = round(meant / 100, 6)
                 self.disc_var.set(f"{meant:g}")
 
+        price = candidate.get("base_price")
+        if (
+            isinstance(price, (int, float))
+            and MAX_AUTO_PDF_PRICE <= float(price) <= MAX_APPROVED_CATALOG_PRICE
+            and not candidate.get("_high_price_confirmed")
+        ):
+            price_val = float(price)
+            if not messagebox.askyesno(
+                "تأكيد السعر المرتفع / Confirm High Price",
+                f"السعر {price_val:,.2f} ج.م يساوي أو يتجاوز 10,000 ج.م.\n"
+                "هل هذا سعر حقيقي لدواء مرتفع الثمن، وليس كوداً أو تركيزاً مدمجاً مع السعر؟\n\n"
+                f"The price {price_val:,.2f} EGP is >= 10,000 EGP.\n"
+                "Is this a genuine high-price medication, not a code or dosage merged with the price?",
+            ):
+                return
+            candidate["_high_price_confirmed"] = True
+        high_price = {"allow_high_price": True} if candidate.get("_high_price_confirmed") else {}
+
         try:
             if self.selected_issue and (self.selected_issue.is_region_level or (
                 self.selected_issue.identity and self.selected_issue.identity.is_region_issue
@@ -1674,9 +1695,11 @@ class CatalogReviewWindow(ctk.CTkToplevel):
                 if not self._custom_drag_bbox:
                     messagebox.showwarning("تنبيه / Warning", "Highlight one row inside the region before saving.")
                     return
-                res = self.service.apply_region_row_correction(self.selected_issue, self._custom_drag_bbox, candidate)
+                res = self.service.apply_region_row_correction(
+                    self.selected_issue, self._custom_drag_bbox, candidate, **high_price
+                )
             else:
-                res = self.service.apply_field_correction(self.selected_source_id, candidate)
+                res = self.service.apply_field_correction(self.selected_source_id, candidate, **high_price)
             self.catalog_result = res
             self._refresh_issue_list()
             self._update_summary_label()
@@ -2433,6 +2456,19 @@ class PharmaProcurementApp(ctk.CTk):
 
     def __init__(self):
         super().__init__()
+
+        # Lets the installer detect a running app. Never blocks startup.
+        self._app_mutex = None
+        try:
+            try:
+                from src import updater as updater_mod
+            except ImportError:
+                import updater as updater_mod
+            acquire_mutex = getattr(updater_mod, "acquire_app_mutex", None)
+            if acquire_mutex is not None:
+                self._app_mutex = acquire_mutex()
+        except Exception as exc:
+            logger.debug(f"App mutex not acquired: {exc}")
 
         self.title("نظام المشتريات الصيدلانية v2.7.5 / Egyptian Pharma Procurement Optimizer v2.7.5")
         self.geometry("1200x780")

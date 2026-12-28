@@ -645,7 +645,11 @@ def wire_catalog_correction_service(service_cls: Optional[Any] = None) -> None:
                             # Extract field updates cleanly
                             self._field_corrections[sid] = {
                                 k: v for k, v in val.items()
-                                if k in ("item_name", "base_price", "discount_rate", "stock_status", "name", "price", "discount", "stock")
+                                if k in (
+                                    "item_name", "base_price", "discount_rate", "stock_status",
+                                    "name", "price", "discount", "stock",
+                                    "_high_price_confirmed", "_manual_region_bbox",
+                                )
                             }
                     # Load excluded rows
                     excl = doc.get("excluded_rows", {})
@@ -697,9 +701,9 @@ def wire_catalog_correction_service(service_cls: Optional[Any] = None) -> None:
             return res
 
         def apply_field_correction_with_persistence(
-            self: Any, source_id: str, field_updates: Dict[str, Any]
+            self: Any, source_id: str, field_updates: Dict[str, Any], *args: Any, **kwargs: Any
         ) -> Any:
-            res = orig_apply_field(self, source_id, field_updates)
+            res = orig_apply_field(self, source_id, field_updates, *args, **kwargs)
             return _persist_service_state(self, res)
 
         def apply_table_column_mapping_with_persistence(
@@ -744,6 +748,7 @@ def wire_catalog_correction_service(service_cls: Optional[Any] = None) -> None:
             return res
 
         def get_refreshed_with_persistence(self: Any, refresh: bool = False) -> Any:
+            base_parsed = refresh or self._base_catalog_result is None
             res = orig_get_refreshed(self, refresh=refresh)
             rev = getattr(self, "corrections_revision", 0)
             if res and getattr(res, "fingerprint", None):
@@ -752,6 +757,20 @@ def wire_catalog_correction_service(service_cls: Optional[Any] = None) -> None:
                 meta = res.dataframe.attrs.get("catalog_import")
                 if isinstance(meta, dict):
                     meta["corrections_revision"] = rev
+            if base_parsed and rev and res is not None:
+                # Parsing the base cached the uncorrected list under the current corrections revision, so
+                # procurement would reuse it as up to date. Cache the corrected list in its place.
+                try:
+                    try:
+                        from .controller import global_catalog_cache
+                    except ImportError:
+                        from controller import global_catalog_cache
+                    if res.dataframe.empty:
+                        global_catalog_cache.remove(self.catalog_path)
+                    else:
+                        global_catalog_cache.set(self.catalog_path, res.to_dataframe(), force=True)
+                except Exception as exc:
+                    logger.warning(f"Could not cache the corrected catalog: {exc}")
             return res
 
         service_cls.__init__ = init_with_persistence  # type: ignore

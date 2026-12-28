@@ -146,7 +146,7 @@ class TestV113CatalogReadingAndClassification:
         if os.path.exists(bat_path):
             with open(bat_path, "r", encoding="utf-8", errors="ignore") as f:
                 bat_text = f.read()
-            assert ("v1.1.3" in bat_text) or ("v1.1.4" in bat_text) or ("v1.1.5" in bat_text) or ("v1.1" in bat_text)
+            assert ("v1.1.3" in bat_text) or ("v1.1.4" in bat_text) or ("v1.1.5" in bat_text) or ("v1.1" in bat_text) or ("v2." in bat_text)
 
     def test_file_list_model_ignores_unknown_and_previous_reports(self, tmp_path):
         """FileListModel.add_paths must ignore previous reports and unknown files rather than adding them as Catalogs."""

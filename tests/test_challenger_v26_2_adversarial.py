@@ -493,22 +493,23 @@ class TestAdversarialProcurementExclusion(unittest.TestCase):
         self.assertNotIn('Unresolved Region Med', consolidated['item_name'].values)
 
     def test_adv_strictly_excludes_out_of_bounds_prices(self):
-        """Prices <= 0.0, > 10000.0, negative, or NaN are strictly excluded."""
+        """Prices <= 0.0, > 100000.0, negative, or NaN are strictly excluded."""
         items = [
             {'item_name': 'Zero Price Med', 'base_price': 0.0, 'discount_rate': 0.10},
             {'item_name': 'Negative Price Med', 'base_price': -25.0, 'discount_rate': 0.10},
-            {'item_name': 'Excessive Price Med', 'base_price': 10000.50, 'discount_rate': 0.10},
+            {'item_name': 'Excessive Price Med', 'base_price': 100000.50, 'discount_rate': 0.10},
             {'item_name': 'Absurd Price Med', 'base_price': 999999.0, 'discount_rate': 0.10},
-            {'item_name': 'Valid Max Price Med', 'base_price': 10000.0, 'discount_rate': 0.10},
+            {'item_name': 'Valid Max Price Med', 'base_price': 100000.0, 'discount_rate': 0.10},
+            {'item_name': 'Valid High Price Med', 'base_price': 12250.0, 'discount_rate': 0.10},
             {'item_name': 'Valid Regular Price Med', 'base_price': 75.0, 'discount_rate': 0.10},
         ]
         df = _create_sample_catalog_df(items)
         res = CatalogResult(dataframe=df, diagnostics=_make_diagnostics("complete", accepted=len(items)), fingerprint=self.fp)
 
         consolidated = _build_consolidated_inventory([res.to_dataframe()], allow_partial_imports=True)
-        self.assertEqual(len(consolidated), 2)
+        self.assertEqual(len(consolidated), 3)
         valid_names = set(consolidated['item_name'].values)
-        self.assertEqual(valid_names, {'Valid Max Price Med', 'Valid Regular Price Med'})
+        self.assertEqual(valid_names, {'Valid Max Price Med', 'Valid High Price Med', 'Valid Regular Price Med'})
 
     def test_adv_strictly_excludes_out_of_bounds_discounts(self):
         """Discounts < 0.0 or > 0.85 (85%) are strictly excluded."""
@@ -617,8 +618,8 @@ class TestAdversarialZeroValidItemsBlock(unittest.TestCase):
 
     def test_adv_zero_valid_items_raises_pipeline_execution_error(self):
         """run_procurement_pipeline cleanly aborts with PipelineExecutionError when catalog yields 0 valid items."""
-        # Catalog where all rows have invalid prices > 10000
-        items = [{'item_name': 'Invalid Med', 'base_price': 50000.0, 'discount_rate': 0.10}]
+        # Catalog where all rows have invalid prices > 100000
+        items = [{'item_name': 'Invalid Med', 'base_price': 150000.0, 'discount_rate': 0.10}]
         df = _create_sample_catalog_df(items)
         res = CatalogResult(dataframe=df, diagnostics=_make_diagnostics("complete", accepted=1), fingerprint=self.fp)
         catalog_cache = {self.catalog_pdf: res.to_dataframe()}

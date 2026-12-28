@@ -63,6 +63,14 @@ except ImportError:
         def get_corrections_revision(path: str, corrections_dir: Optional[str] = None) -> int:
             return 0
 
+try:
+    from .catalog_reader import MAX_APPROVED_CATALOG_PRICE
+except ImportError:
+    try:
+        from catalog_reader import MAX_APPROVED_CATALOG_PRICE
+    except ImportError:
+        MAX_APPROVED_CATALOG_PRICE = 100000.0
+
 logger = logging.getLogger("ProcurementPipeline")
 
 
@@ -656,7 +664,7 @@ def excel_catalog_problem(df: pd.DataFrame) -> tuple[Optional[str], Optional[str
     if df is None or df.empty:
         return (df.attrs.get("excel_catalog_error") if df is not None else None) or EXCEL_CATALOG_NO_ITEMS, None
     prices = pd.to_numeric(df["base_price"], errors="coerce")
-    priced = (prices > 0.0) & (prices <= 10000.0)
+    priced = (prices > 0.0) & (prices <= MAX_APPROVED_CATALOG_PRICE)
     if not priced.any():
         return EXCEL_CATALOG_NO_PRICES, None
     discounts = pd.to_numeric(df["discount_rate"], errors="coerce")
@@ -863,7 +871,8 @@ def _build_consolidated_inventory(
       * Rows marked with ReviewIssue where resolved is False
       * Regions in unresolved_region_count
     - Strict validation filters:
-      * Clinical price limits: base_price in (0.0, 10000.0]
+      * Clinical price limits: base_price in (0.0, MAX_APPROVED_CATALOG_PRICE]. PDF prices from
+        MAX_AUTO_PDF_PRICE up only reach this point once confirmed in Review & Fix.
       * Discount limits: discount_rate in [0.0, 0.85]
       * Medicine name: non-empty, non-noise
       * Stock status: in-stock
@@ -920,7 +929,7 @@ def _build_consolidated_inventory(
 
         if "base_price" in clean.columns:
             clean["base_price"] = pd.to_numeric(clean["base_price"], errors="coerce")
-            clean = clean[(clean["base_price"] > 0.0) & (clean["base_price"] <= 10000.0)]
+            clean = clean[(clean["base_price"] > 0.0) & (clean["base_price"] <= MAX_APPROVED_CATALOG_PRICE)]
 
         if "discount_rate" in clean.columns:
             clean["discount_rate"] = pd.to_numeric(clean["discount_rate"], errors="coerce")

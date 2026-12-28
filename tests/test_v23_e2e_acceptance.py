@@ -229,7 +229,7 @@ class TestF23VersionPackagingTroubleshooting(unittest.TestCase):
         with open(iss_path, "r", encoding="utf-8") as f:
             iss_content = f.read()
         self.assertTrue(
-            any(v in iss_content for v in ('MyAppVersion "2.3"', 'MyAppVersion "2.4"', 'MyAppVersion "2.5"', 'MyAppVersion "2.6"', 'MyAppVersion "2.7"', 'MyAppVersion "2.7.2"')),
+            any(v in iss_content for v in ('MyAppVersion "2.3"', 'MyAppVersion "2.4"', 'MyAppVersion "2.5"', 'MyAppVersion "2.6"', 'MyAppVersion "2.7"', 'MyAppVersion "2.7.2"', 'MyAppVersion "2.7.3"', 'MyAppVersion "2.7.4"', 'MyAppVersion "2.7.5"')),
             "installer.iss must define MyAppVersion as '2.3'+'"
         )
 

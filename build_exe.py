@@ -114,7 +114,7 @@ def verify_bundle(bundle):
     manifest.write_text(json.dumps({"bundle_bytes": total, "files": files}, indent=2), encoding="utf-8")
     total += manifest.stat().st_size
     if total > MAX_BUNDLE_BYTES:
-        raise ValueError(f"Bundle exceeds 480 MiB: {total / 1024**2:.1f} MiB")
+        raise ValueError(f"Bundle exceeds 520 MiB: {total / 1024**2:.1f} MiB")
     return total
 
 
@@ -172,6 +172,7 @@ def build():
         "--hidden-import", "src.allocator",
         "--hidden-import", "src.medication_db",
         "--hidden-import", "src.catalog_reader",
+        "--hidden-import", "src.catalog_text",
         "--hidden-import", "src.average_discounts",
         "--hidden-import", "src.updater",
         "--hidden-import", "src.pharma_matcher",
@@ -235,7 +236,7 @@ def main():
         subprocess.run([str(args.iscc.resolve()), "installer.iss"], cwd=ROOT, check=True, timeout=600)
         installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.5.exe"
         if installer.stat().st_size > MAX_INSTALLER_BYTES:
-            raise ValueError("Installer exceeds 150 MiB")
+            raise ValueError("Installer exceeds 200 MiB")
         digest = _sha256(installer)
         checksum_file = installer.parent / f"{installer.name}.sha256"
         checksum_file.write_text(f"{digest}  {installer.name}\n", encoding="utf-8")

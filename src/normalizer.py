@@ -668,8 +668,8 @@ def fix_spaced_and_reversed_digits(text: str) -> str:
     return t
 
 @functools.lru_cache(maxsize=32768)
-def is_arabic_text_reversed(text: str) -> bool:
-    """Evaluates whether an Arabic string has reversed letter stream order."""
+def _is_arabic_text_reversed_cached(text: str) -> bool:
+    """Cached string-only implementation of is_arabic_text_reversed."""
     if not text:
         return False
     t_clean = strip_illegal_characters(str(text))
@@ -712,10 +712,23 @@ def is_arabic_text_reversed(text: str) -> bool:
             fwd_score += 3
     return rev_score > fwd_score
 
+
+def is_arabic_text_reversed(text: Any) -> bool:
+    """Evaluates whether an Arabic string has reversed letter stream order."""
+    if not text:
+        return False
+    if not isinstance(text, str):
+        text = str(text)
+    return _is_arabic_text_reversed_cached(text)
+
+
+is_arabic_text_reversed.cache_clear = _is_arabic_text_reversed_cached.cache_clear
+is_arabic_text_reversed.cache_info = _is_arabic_text_reversed_cached.cache_info
+
 @functools.lru_cache(maxsize=32768)
-def unreverse_arabic_text(text: str, force_reverse: Optional[bool] = None) -> str:
-    """Detects reversed Arabic text inside PDF-extracted text and restores natural reading order without corrupting digits or forward text."""
-    if not text or not isinstance(text, str):
+def _unreverse_arabic_text_cached(text: str, force_reverse: Optional[bool] = None) -> str:
+    """Cached string-only implementation of unreverse_arabic_text."""
+    if not text:
         return ""
     
     text = strip_illegal_characters(text)
@@ -824,6 +837,18 @@ def unreverse_arabic_text(text: str, force_reverse: Optional[bool] = None) -> st
     return re.sub(r'\s+', ' ', text).strip()
 
 
+def unreverse_arabic_text(text: Any, force_reverse: Optional[bool] = None) -> str:
+    """Detects reversed Arabic text inside PDF-extracted text and restores natural reading order without corrupting digits or forward text."""
+    if not text or not isinstance(text, str):
+        return ""
+    force_flag = force_reverse if isinstance(force_reverse, bool) else None
+    return _unreverse_arabic_text_cached(text, force_flag)
+
+
+unreverse_arabic_text.cache_clear = _unreverse_arabic_text_cached.cache_clear
+unreverse_arabic_text.cache_info = _unreverse_arabic_text_cached.cache_info
+
+
 
 def resolve_group_arabic_direction(rows: Sequence[Sequence[Any]], name_col: int) -> str:
     """
@@ -859,14 +884,9 @@ def resolve_group_arabic_direction(rows: Sequence[Sequence[Any]], name_col: int)
 
 
 @functools.lru_cache(maxsize=32768)
-def pre_tokenize_pharma_string(text: str) -> str:
-    """
-    Decouples glued numbers, dosage units, and packaging forms in pharmaceutical names.
-    E.g.: 'ابيزيثرو500مجم3قرص' -> 'ابيزيثرو 500 مجم 3 قرص'
-          'اتراكون14كبسوله' -> 'اتراكون 14 كبسوله'
-          'Augmentin1g14tab' -> 'Augmentin 1 g 14 tab'
-    """
-    if not text or not isinstance(text, str):
+def _pre_tokenize_pharma_string_cached(text: str) -> str:
+    """Cached string-only implementation of pre_tokenize_pharma_string."""
+    if not text:
         return ""
     t = strip_illegal_characters(str(text))
     t = decode_custom_catalog_glyphs(t)
@@ -907,12 +927,28 @@ def pre_tokenize_pharma_string(text: str) -> str:
     return re.sub(r'\s+', ' ', t).strip()
 
 
+def pre_tokenize_pharma_string(text: Any) -> str:
+    """
+    Decouples glued numbers, dosage units, and packaging forms in pharmaceutical names.
+    E.g.: 'ابيزيثرو500مجم3قرص' -> 'ابيزيثرو 500 مجم 3 قرص'
+          'اتراكون14كبسوله' -> 'اتراكون 14 كبسوله'
+          'Augmentin1g14tab' -> 'Augmentin 1 g 14 tab'
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    return _pre_tokenize_pharma_string_cached(text)
+
+
+pre_tokenize_pharma_string.cache_clear = _pre_tokenize_pharma_string_cached.cache_clear
+pre_tokenize_pharma_string.cache_info = _pre_tokenize_pharma_string_cached.cache_info
+
+
 @functools.lru_cache(maxsize=32768)
-def normalize_drug_text(text: str) -> str:
-    """Canonical text normalizer based on medicine-price-comparator-new skill with pre-tokenization."""
+def _normalize_drug_text_cached(text: str) -> str:
+    """Cached string-only implementation of normalize_drug_text."""
     if not text:
         return ""
-    text = pre_tokenize_pharma_string(text)
+    text = _pre_tokenize_pharma_string_cached(text)
     text = strip_illegal_characters(text)
     t = unicodedata.normalize('NFKD', str(text)).translate(EASTERN_ARABIC_DIGITS).translate(ARABIC_CHAR_TRANS)
     t = t.replace('/', ' ').replace('٫', '.').replace('،', ',').replace('٪', '%')
@@ -925,6 +961,17 @@ def normalize_drug_text(text: str) -> str:
     t = re.sub(r'[كک]', 'ك', t)
     t = re.sub(r'[ؤ]', 'و', t)
     return t.lower()
+
+
+def normalize_drug_text(text: Any) -> str:
+    """Canonical text normalizer based on medicine-price-comparator-new skill with pre-tokenization."""
+    if not text or not isinstance(text, str):
+        return ""
+    return _normalize_drug_text_cached(text)
+
+
+normalize_drug_text.cache_clear = _normalize_drug_text_cached.cache_clear
+normalize_drug_text.cache_info = _normalize_drug_text_cached.cache_info
 
 
 CANONICAL_NOISE_WORDS = [
@@ -2172,9 +2219,9 @@ def _extract_canonical_brand_cached(text: str) -> str:
 
 
 @functools.lru_cache(maxsize=32768)
-def normalize_arabic_text(text: str) -> str:
-    """Normalize Arabic string for fuzzy matching."""
-    if not text or not isinstance(text, str):
+def _normalize_arabic_text_cached(text: str) -> str:
+    """Cached string-only implementation of normalize_arabic_text."""
+    if not text:
         return ""
     
     text = strip_illegal_characters(text)
@@ -2209,6 +2256,19 @@ def normalize_arabic_text(text: str) -> str:
         text = re.sub(r'\b(?:خاص|نقدي|مميز|جدا|جديد|قديم|باكو|علبة|شريط|شرايط|قرص|اقراص|اقرص|لرص|صارقا|صرق|كبسول|كبسولة|امبول|فيال|نقط|قطرة|شراب|شرب|مرهم|كريم|جل|جيل)\b', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip().lower()
     return text
+
+
+def normalize_arabic_text(text: Any) -> str:
+    """Normalize Arabic string for fuzzy matching."""
+    if not text or not isinstance(text, str):
+        return ""
+    return _normalize_arabic_text_cached(text)
+
+
+normalize_arabic_text.cache_clear = _normalize_arabic_text_cached.cache_clear
+normalize_arabic_text.cache_info = _normalize_arabic_text_cached.cache_info
+extract_canonical_brand.cache_clear = _extract_canonical_brand_cached.cache_clear
+extract_canonical_brand.cache_info = _extract_canonical_brand_cached.cache_info
 
 def parse_discount(val) -> float:
     """Parse discount string or number into float strictly between 0.0 and 0.85 (85% max wholesale discount)."""
@@ -2286,8 +2346,8 @@ def is_catalog_noise(text: str) -> bool:
     return False
 
 @functools.lru_cache(maxsize=32768)
-def parse_dosage_and_pack(item_name: str):
-    """Extract dosage strengths and pack sizes from item name."""
+def _parse_dosage_and_pack_cached(item_name: str):
+    """Cached string-only implementation of parse_dosage_and_pack."""
     if not item_name:
         return '', ''
     text = str(item_name).translate(EASTERN_ARABIC_DIGITS).translate(ARABIC_CHAR_TRANS)
@@ -2335,6 +2395,19 @@ def parse_dosage_and_pack(item_name: str):
     
     return dosage, pack_size
 
+
+def parse_dosage_and_pack(item_name: Any):
+    """Extract dosage strengths and pack sizes from item name."""
+    if not item_name:
+        return '', ''
+    if not isinstance(item_name, str):
+        item_name = str(item_name)
+    return _parse_dosage_and_pack_cached(item_name)
+
+
+parse_dosage_and_pack.cache_clear = _parse_dosage_and_pack_cached.cache_clear
+parse_dosage_and_pack.cache_info = _parse_dosage_and_pack_cached.cache_info
+
 def extract_dosage_form(item_name: str) -> str:
     """Classifies medicine pharmaceutical dosage form / formulation."""
     if not item_name:
@@ -2369,11 +2442,11 @@ def extract_dosage_form(item_name: str) -> str:
 MODIFIER_NOISE = {'ادفانس', 'فورت', 'بلس', 'بلاس', 'بلص', 'اكسترا', 'كبار', 'اطفال', 'مساج', 'رجال', 'نساء', 'تريو', 'كومبي', 'سريع', 'فوري', 'مطور'}
 
 @functools.lru_cache(maxsize=16384)
-def extract_sorted_brand_tokens(text: str) -> str:
-    """Extracts sorted core brand tokens, invariant to word reordering in warehouse catalogs."""
+def _extract_sorted_brand_tokens_cached(text: str) -> str:
+    """Cached string-only implementation of extract_sorted_brand_tokens."""
     if not text:
         return ""
-    t = normalize_drug_text(text)
+    t = _normalize_drug_text_cached(text)
     t = t.replace('/', ' ')
     for w in sorted(CANONICAL_NOISE_WORDS, key=len, reverse=True):
         t = re.sub(rf'{w}', ' ', t)
@@ -2384,6 +2457,17 @@ def extract_sorted_brand_tokens(text: str) -> str:
         brand_words = words
     clean_words = [w[2:] if w.startswith('ال') and len(w) > 4 else w for w in brand_words]
     return ''.join(sorted(clean_words))
+
+
+def extract_sorted_brand_tokens(text: Any) -> str:
+    """Extracts sorted core brand tokens, invariant to word reordering in warehouse catalogs."""
+    if not text or not isinstance(text, str):
+        return ""
+    return _extract_sorted_brand_tokens_cached(text)
+
+
+extract_sorted_brand_tokens.cache_clear = _extract_sorted_brand_tokens_cached.cache_clear
+extract_sorted_brand_tokens.cache_info = _extract_sorted_brand_tokens_cached.cache_info
 
 def fix_arwasoft_arabic_numbers(text: str) -> str:
     """

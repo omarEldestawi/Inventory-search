@@ -23,6 +23,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - In an Excel column of fractions such as `0.24`, a `1.00` or `١` stored as text is left blank instead of read as 1%.
 - The Arabic percent sign (`٪`) is read, and CSV lists separated by semicolons load.
 - Saving a correction with a discount below 1% asks whether a whole percentage was meant.
+- Pharmacist-confirmed Review corrections and Excel/CSV price lists now support high-price medications up to 100,000 EGP (while automatic PDF extraction still routes prices >= 10,000 EGP to Review).
+- Auto-updater cleanly shuts down persistent child OCR workers and releases `EgyptianPharmaOptimizer_AppMutex` before launching Inno Setup.
+- Fixed `MedicineAllocator` to preserve unknown (`NaN`) discounts without coercing them to 0%, and guarded `lru_cache` text normalizers against non-string inputs.
+
+## [2.7.4] - 2026-12-25
+
+### Added & Improved
+
+- Hardened auto-updater security with an HTTPS host allowlist, redirect validation, mandatory SHA-256 checksum and pre-launch TOCTOU verification, and direct Inno Setup execution.
+- Added 2-letter interactive manual search with Arabic/English keyboard `Ctrl+V/C/X/A` clipboard support.
+- Pinned `pymupdf>=1.24.0,<2.0.0`.
+
+## [2.7.3] - 2026-11-28
+
+### Added & Improved
+
+- Added Tier 1 & Tier 2 canonical brand and token-index matching optimizations with `lru_cache` memoization.
+- Unified procurement output into a single Arabic RTL Excel report.
 
 ## [2.7.2] - 2026-11-14
 

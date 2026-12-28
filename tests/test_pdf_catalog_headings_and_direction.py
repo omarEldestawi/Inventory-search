@@ -171,3 +171,140 @@ def test_correction_below_one_percent_is_confirmed(monkeypatch, answer, saved):
     app_gui.CatalogReviewWindow._on_apply_correction(window)
     assert applied[0]["discount_rate"] == pytest.approx(saved)
     assert "24%" in calls[0]
+
+
+MOUNJARO = {"item_name": "Mounjaro 5mg Vial", "base_price": "12,250", "discount_rate": "15%"}
+
+
+@pytest.fixture
+def corrections_dir(tmp_path):
+    from src.catalog_corrections import set_corrections_dir
+    set_corrections_dir(str(tmp_path / "corrections"))
+    yield
+    set_corrections_dir(None)
+
+
+def _write_pdf_table(path, rows):
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page()
+    xs, height = [40, 280, 400, 520], 24
+    for r in range(len(rows) + 1):
+        page.draw_line((xs[0], 40 + r * height), (xs[-1], 40 + r * height))
+    for x in xs:
+        page.draw_line((x, 40), (x, 40 + len(rows) * height))
+    for r, row in enumerate(rows):
+        for c, cell in enumerate(row):
+            page.insert_text((xs[c] + 5, 56 + r * height), cell, fontsize=10)
+    doc.save(path)
+    doc.close()
+
+
+@pytest.mark.parametrize("text, price", [
+    ("12,250", 12250.0), ("12,250.00", 12250.0), ("١٢٬٢٥٠", 12250.0), ("136,5", 136.5), ("1,250", 1250.0),
+])
+def test_text_prices_keep_their_thousands(text, price):
+    from src.catalog_service import extract_numeric
+    assert extract_numeric(text) == price
+    item = {"item_name": "Mounjaro 5mg", "base_price": text}
+    valid, err = validate_catalog_item(item)
+    assert (valid, err) == ((True, None) if price < 10000 else (False, f"invalid_price_out_of_bounds: {price}"))
+    assert validate_catalog_item(item, allow_high_price=True) == (True, None)
+
+
+@pytest.mark.parametrize("price, plain, confirmed", [
+    (9999.99, True, True), (10000.0, False, True), (100000.0, False, True), (100000.01, False, False),
+])
+def test_price_limits(price, plain, confirmed):
+    item = {"item_name": "Mounjaro 5mg", "base_price": price}
+    assert validate_catalog_item(item)[0] is plain
+    assert validate_catalog_item(item, allow_high_price=True)[0] is confirmed
+    assert validate_catalog_item(dict(item, _high_price_confirmed=True))[0] is confirmed
+
+
+def test_high_pdf_price_needs_confirmation_then_persists(tmp_path, corrections_dir):
+    from src.catalog_service import CatalogCorrectionService
+    from src.controller import inspect_catalog
+    from src.manual_search_adapter import ManualSearchAdapter
+    from src.pipeline import _build_consolidated_inventory
+
+    path = str(tmp_path / "warehouse.pdf")
+    _write_pdf_table(path, [
+        ["Item Name", "Price", "Discount"],
+        ["Panadol Extra 500mg", "50.00", "20"],
+        ["Mounjaro 5mg Vial", "12,250.00", "15"],
+        ["Cataflam 50mg", "80.00", "25"],
+    ])
+    service = CatalogCorrectionService(path)
+    before = service.get_refreshed_catalog_result()
+    assert sorted(before.dataframe["base_price"]) == [50.0, 80.0]
+    issue, = service.list_unresolved_issues()
+    assert issue.rejection_reason == "invalid_price_12250.0"
+
+    with pytest.raises(ValueError, match="invalid_price_out_of_bounds"):
+        service.apply_field_correction(issue.source_id, MOUNJARO)
+    with pytest.raises(ValueError, match="invalid_price_out_of_bounds"):
+        service.apply_field_correction(issue.source_id, dict(MOUNJARO, base_price=150000.0), allow_high_price=True)
+    assert len(service.list_unresolved_issues()) == 1
+
+    service.apply_field_correction(issue.source_id, MOUNJARO, allow_high_price=True)
+
+    reloaded = CatalogCorrectionService(path)
+    assert reloaded._field_corrections[issue.source_id]["_high_price_confirmed"] is True
+    for result in (service.get_refreshed_catalog_result(), reloaded.get_refreshed_catalog_result()):
+        assert result.issues_by_source_id[issue.source_id].resolved
+        row = result.dataframe[result.dataframe["item_name"] == "Mounjaro 5mg Vial"].iloc[0]
+        assert (row["base_price"], row["discount_rate"]) == (12250.0, 0.15)
+
+    inventory = _build_consolidated_inventory([inspect_catalog(path).to_dataframe()], allow_partial_imports=True)
+    assert sorted(inventory["base_price"]) == [50.0, 80.0, 12250.0]
+    assert 12250.0 in ManualSearchAdapter([path])._allocator.valid_inv["base_price"].tolist()
+
+
+def test_confirmed_row_inside_an_image_region_survives_reload(tmp_path, corrections_dir):
+    from src.catalog_diagnostics import SourceIdentity
+    from src.catalog_service import CatalogCorrectionService
+    path = str(tmp_path / "scan.pdf")
+    _write_pdf_table(path, [["Item Name", "Price", "Discount"], ["Panadol Extra 500mg", "50.00", "20"]])
+    region = ReviewIssue(
+        source_id="p1_t9_region", bbox=[0.0, 200.0, 500.0, 400.0],
+        identity=SourceIdentity(page=1, table=9, is_region_issue=True, source_id="p1_t9_region"),
+    )
+    service = CatalogCorrectionService(path)
+    box = [10, 210, 400, 230]
+    with pytest.raises(ValueError, match="invalid_price_out_of_bounds"):
+        service.apply_region_row_correction(region, box, MOUNJARO)
+    service.apply_region_row_correction(region, box, MOUNJARO, allow_high_price=True)
+    saved, = CatalogCorrectionService(path)._field_corrections.values()
+    assert saved["_high_price_confirmed"] is True
+    assert saved["_manual_region_bbox"] == [10.0, 210.0, 400.0, 230.0]
+
+
+@pytest.mark.parametrize("typed, answer, prompts, saved", [
+    ("12,250", True, 1, 12250.0), ("12,250", False, 1, None), ("136,5", True, 0, 136.5), ("150,000", True, 0, None),
+])
+def test_review_editor_confirms_high_prices(monkeypatch, typed, answer, prompts, saved):
+    asked, applied = [], []
+    monkeypatch.setattr(app_gui.messagebox, "askyesno", lambda title, text: asked.append(text) or answer)
+    monkeypatch.setattr(app_gui.messagebox, "showinfo", lambda *a: None)
+    monkeypatch.setattr(app_gui.messagebox, "showwarning", lambda *a: None)
+    monkeypatch.setattr(app_gui.CatalogReviewWindow, "_fast_set_label_text", lambda *a, **k: None)
+
+    def apply(sid, candidate, **kwargs):
+        applied.append((candidate["base_price"], kwargs))
+        return SimpleNamespace(review_issues=[])
+
+    def var(value):
+        return SimpleNamespace(get=lambda: value, set=lambda v: None)
+
+    window = SimpleNamespace(
+        selected_source_id="s", selected_issue=None, current_page=1, inline_validation_lbl=None,
+        name_var=var("Mounjaro 5mg Vial"), price_var=var(typed), disc_var=var("15"), stock_var=var("Available"),
+        service=SimpleNamespace(warehouse_name="w", apply_field_correction=apply),
+        _refresh_issue_list=lambda: None, _update_summary_label=lambda: None, _render_pdf_page=lambda: None,
+    )
+    window._run_inline_validation = lambda: app_gui.CatalogReviewWindow._run_inline_validation(window)
+    app_gui.CatalogReviewWindow._on_apply_correction(window)
+    assert len(asked) == prompts
+    expected = [] if saved is None else [(saved, {"allow_high_price": True} if saved >= 10000 else {})]
+    assert applied == expected

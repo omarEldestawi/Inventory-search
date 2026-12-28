@@ -39,10 +39,12 @@ try:
         source_id_matches,
     )
     from .catalog_reader import (
+        MAX_AUTO_PDF_PRICE,
         CatalogImportMetadata,
         parse_dosage_and_pack,
         validate_catalog_item,
     )
+    from .catalog_text import normalize_number_marks
     from .normalizer import (
         normalize_arabic_text,
         normalize_vendor_name,
@@ -65,10 +67,12 @@ except ImportError:
         source_id_matches,
     )
     from catalog_reader import (
+        MAX_AUTO_PDF_PRICE,
         CatalogImportMetadata,
         parse_dosage_and_pack,
         validate_catalog_item,
     )
+    from catalog_text import normalize_number_marks
     from normalizer import (
         normalize_arabic_text,
         normalize_vendor_name,
@@ -474,26 +478,36 @@ class CatalogCorrectionService:
             return self.get_refreshed_catalog_result()
 
     def apply_field_correction(
-        self, source_id: str, field_updates: Dict[str, Any]
+        self, source_id: str, field_updates: Dict[str, Any], *, allow_high_price: bool = False
     ) -> CatalogResult:
         """
         Applies validated field correction to a specific source identity item atomically.
+        Prices from MAX_AUTO_PDF_PRICE up need allow_high_price (the pharmacist's confirmation), which
+        is stored with the correction so that it survives a restart.
         """
         # Validate correction data through canonical validation
-        valid, err = validate_catalog_item(field_updates)
+        valid, err = validate_catalog_item(field_updates, allow_high_price=allow_high_price)
         if not valid:
             raise ValueError(f"Invalid field correction: {err}")
+
+        updates_to_store = dict(field_updates)
+        if allow_high_price or bool(field_updates.get("_high_price_confirmed")):
+            raw_price = field_updates.get("base_price", field_updates.get("price", field_updates.get("Price")))
+            if (extract_numeric(raw_price) or 0.0) >= MAX_AUTO_PDF_PRICE:
+                updates_to_store["_high_price_confirmed"] = True
 
         with self._lock:
             for k in [k for k in self._excluded_rows if source_id_matches(k, source_id)]:
                 self._excluded_rows.pop(k, None)
             for k in [k for k in self._field_corrections if k != source_id and source_id_matches(k, source_id)]:
                 self._field_corrections.pop(k, None)
-            self._field_corrections[source_id] = dict(field_updates)
+            self._field_corrections[source_id] = updates_to_store
             self._catalog_result = None
             return self.get_refreshed_catalog_result()
 
-    def apply_region_row_correction(self, region: ReviewIssue, bbox, field_updates: Dict[str, Any]) -> CatalogResult:
+    def apply_region_row_correction(
+        self, region: ReviewIssue, bbox, field_updates: Dict[str, Any], *, allow_high_price: bool = False
+    ) -> CatalogResult:
         """Save one pharmacist-verified row within a still-unresolved image region."""
         if region.identity is None or not (region.is_region_level or region.identity.is_region_issue) or not region.bbox or len(bbox) != 4:
             raise ValueError("Select one row inside the image region")
@@ -506,7 +520,9 @@ class CatalogCorrectionService:
         row_number = int.from_bytes(digest[:8], "big")
         identity = region.identity
         source_id = f"p{identity.page}_t{identity.table}_g{identity.group or 0}_r{row_number}"
-        return self.apply_field_correction(source_id, dict(field_updates, _manual_region_bbox=location))
+        return self.apply_field_correction(
+            source_id, dict(field_updates, _manual_region_bbox=location), allow_high_price=allow_high_price
+        )
 
     def exclude_row(
         self, source_id: str, reason: str = "manual_exclusion"
@@ -587,10 +603,7 @@ class CatalogCorrectionService:
         dosage, unit_size = parse_dosage_and_pack(name)
 
         raw_p = item_dict.get("base_price", item_dict.get("price", 0.0))
-        try:
-            price_val = float(raw_p)
-        except (ValueError, TypeError):
-            price_val = 0.0
+        price_val = extract_numeric(raw_p) or 0.0
 
         raw_d = item_dict.get("discount_rate", item_dict.get("discount"))
         discount_val = None
@@ -941,10 +954,10 @@ class CatalogCorrectionService:
 
 
 def extract_numeric(val: Any) -> Optional[float]:
-    """Extracts float from value or string with Eastern digits/commas replaced."""
+    """Extracts float from value or string with Eastern digits, thousands separators and decimal marks."""
     if val is None:
         return None
-    s = str(val).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")).replace(",", ".").strip()
+    s = normalize_number_marks(str(val).strip()).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
     try:
         f = float(s)
         return f if not (math.isnan(f) or math.isinf(f)) else None
@@ -954,7 +967,7 @@ def extract_numeric(val: Any) -> Optional[float]:
 
 def re_is_pure_num(val: str) -> bool:
     """Checks if string is solely digits/floats."""
-    s = val.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")).replace(",", ".").strip("% \t\n")
+    s = normalize_number_marks(val).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")).strip("% \t\n")
     try:
         float(s)
         return True

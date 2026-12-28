@@ -29,6 +29,14 @@ except ImportError:
     from normalizer import normalize_vendor_name
     from average_discounts import load_average_discounts_file, resolve_default_avg_discounts_path
 
+try:
+    from .catalog_reader import MAX_APPROVED_CATALOG_PRICE
+except ImportError:
+    try:
+        from catalog_reader import MAX_APPROVED_CATALOG_PRICE
+    except ImportError:
+        MAX_APPROVED_CATALOG_PRICE = 100000.0
+
 logger = logging.getLogger("ManualSearchAdapter")
 
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
@@ -153,7 +161,7 @@ class ManualSearchAdapter:
 
                 if "base_price" in clean.columns:
                     clean["base_price"] = pd.to_numeric(clean["base_price"], errors="coerce")
-                    clean = clean[(clean["base_price"] > 0.0) & (clean["base_price"] <= 10000.0)]
+                    clean = clean[(clean["base_price"] > 0.0) & (clean["base_price"] <= MAX_APPROVED_CATALOG_PRICE)]
 
                 if "discount_rate" in clean.columns:
                     clean["discount_rate"] = pd.to_numeric(clean["discount_rate"], errors="coerce")

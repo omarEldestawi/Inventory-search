@@ -137,13 +137,24 @@ class TestCandidateRelevanceOrderingInvariance:
             expected_df = adapter._allocator._find_safe_candidates(q)
             res = adapter.search(q, sort_mode="best_match")
 
-            # Number of candidates match (up to 100)
+            # Safe matches lead (up to 100); interactive prefix/substring matches may follow them
             expected_len = min(len(expected_df), 100)
-            assert len(res.candidates) == expected_len, f"Candidate count mismatch for query '{q}'"
-            assert res.total_matches == len(expected_df), f"total_matches mismatch for query '{q}'"
+            assert len(res.candidates) >= expected_len, f"Candidate count mismatch for query '{q}'"
+            assert res.total_matches >= len(expected_df), f"total_matches mismatch for query '{q}'"
+
+            if q == "بانادول":
+                # The safe matcher needs "اكسترا" spelled out; interactive search still lists both
+                assert expected_df.empty
+                assert res.total_matches == 2
+                assert all("بانادول اكسترا" in c.medicine_name for c in res.candidates)
+                discounts = [c.discount_pct for c in res.candidates]
+                assert len(discounts) == 2
+                assert discounts == sorted(discounts, reverse=True)
+            else:
+                assert expected_len > 0, f"No safe match for query '{q}'"
 
             # Exact verbatim sequence match: medicine name, warehouse, base price, discount
-            for idx, candidate in enumerate(res.candidates):
+            for idx, candidate in enumerate(res.candidates[:expected_len]):
                 exp_row = expected_df.iloc[idx]
                 assert candidate.medicine_name == str(exp_row["item_name"])
                 assert candidate.warehouse_name == str(exp_row["warehouse_name"])

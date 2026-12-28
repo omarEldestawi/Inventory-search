@@ -31,11 +31,11 @@ _RE_NON_DEC_DOT = re.compile(r'(?<!\d)\.|\.(?!\d)')
 _RE_MULTI_SPACE = re.compile(r'\s+')
 
 @functools.lru_cache(maxsize=32768)
-def clean_arabic_string(text: str) -> str:
-    """Normalize Arabic presentation forms, translate all digits, space numbers, and remove diacritics."""
+def _clean_arabic_string_cached(text: str) -> str:
+    """Cached string-only implementation of clean_arabic_string."""
     if not text:
         return ""
-    text = unicodedata.normalize('NFKD', str(text))
+    text = unicodedata.normalize('NFKD', text)
     text = text.translate(DIGITS_MAP)
     text = text.replace('٫', '.')
     # Pre-normalize Egyptian decimal shorthands (e.g. "5." -> "0.5", "25." -> "0.25", ".5" -> "0.5")
@@ -54,10 +54,23 @@ def clean_arabic_string(text: str) -> str:
     text = text.translate(_CLEAN_PUNCT_MAP)
     return _RE_MULTI_SPACE.sub(' ', text).strip().lower()
 
+
+def clean_arabic_string(text: Any) -> str:
+    """Normalize Arabic presentation forms, translate all digits, space numbers, and remove diacritics."""
+    if not text:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    return _clean_arabic_string_cached(text)
+
+
+clean_arabic_string.cache_clear = _clean_arabic_string_cached.cache_clear
+clean_arabic_string.cache_info = _clean_arabic_string_cached.cache_info
+
 @functools.lru_cache(maxsize=16384)
-def extract_form_category(text: str) -> str:
-    """Classifies medicine dosage form into mutually exclusive categories."""
-    t = clean_arabic_string(text)
+def _extract_form_category_cached(text: str) -> str:
+    """Cached string-only implementation of extract_form_category."""
+    t = _clean_arabic_string_cached(text)
     # Strip storage tags before evaluating dosage forms
     t = re.sub(r'\b(?:ث|ثلاجة|ثلاجه)\b', ' ', t)
     t = re.sub(r'\s+', ' ', t).strip()
@@ -124,6 +137,19 @@ def extract_form_category(text: str) -> str:
         
     return 'UNKNOWN'
 
+
+def extract_form_category(text: Any) -> str:
+    """Classifies medicine dosage form into mutually exclusive categories."""
+    if not text:
+        return 'UNKNOWN'
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_form_category_cached(text)
+
+
+extract_form_category.cache_clear = _extract_form_category_cached.cache_clear
+extract_form_category.cache_info = _extract_form_category_cached.cache_info
+
 _PACK_UNITS_PATTERN = r'قرص|اقراص|قراص|لرص|صارقا|صرق|كبسول|كبسولة|كبسوله|كبسولات|كسسول|هلوسبك|امبول|امبولات|لوبما|فيال|فيالات|حقن|حقنه|كيس|اكياس|سايكا|اكلاس|شريط|شرايط|طيرش|باكت|باكو|علبة|علبه|ملل|مل|لتر|جرعة|جرعه|tab|tabs|tablet|tablets|cap|caps|capsule|capsules|amp|amps|ampoule|ampoules|vial|vials|strip|strips|sachet|sachets'
 _DOSAGE_STRENGTH_NUMBERS = frozenset({125, 150, 160, 200, 250, 400, 500, 600, 625, 750, 800, 875, 1000, 1200, 1500, 2000, 5000, 10000, 20000, 50000, 100000, 200000})
 _RE_GLUED_STRIP = re.compile(r'\b(120|180|250|400|500|600|750|800|1000)([1-5])\s*(?:شريط|شرايط)\b')
@@ -147,8 +173,8 @@ def _strip_pack_match(m):
     return ' '
 
 @functools.lru_cache(maxsize=32768)
-def _extract_drug_strengths_cached(text: str) -> frozenset:
-    t = clean_arabic_string(text)
+def _extract_drug_strengths_str_cached(text: str) -> frozenset:
+    t = _clean_arabic_string_cached(text)
     t = _RE_GLUED_STRIP.sub(r'\1 \2 شريط', t)
     t_no_pack = _RE_COMPOUND_PACK.sub(' ', t)
     t_no_pack = _RE_PACK_AFTER.sub(_strip_pack_match, t_no_pack)
@@ -191,6 +217,18 @@ def _extract_drug_strengths_cached(text: str) -> frozenset:
         remaining.add(str(int(val)) if val.is_integer() else str(val))
     return frozenset(remaining)
 
+
+def _extract_drug_strengths_cached(text: Any) -> frozenset:
+    if not text:
+        return frozenset()
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_drug_strengths_str_cached(text)
+
+
+_extract_drug_strengths_cached.cache_clear = _extract_drug_strengths_str_cached.cache_clear
+_extract_drug_strengths_cached.cache_info = _extract_drug_strengths_str_cached.cache_info
+
 def extract_drug_strengths_smart(text: str) -> set:
     """
     Extracts true active ingredient strengths while ignoring packaging counts (e.g. 30 قرص, 5 امبول, 100 مل).
@@ -223,17 +261,29 @@ _RE_COMBO_RATIO = re.compile(r'\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)+')
 _RE_FLOAT_NUM = re.compile(r'\d+(?:\.\d+)?')
 
 @functools.lru_cache(maxsize=32768)
-def extract_milk_type(text: str) -> Optional[str]:
-    t = clean_arabic_string(text)
+def _extract_milk_type_cached(text: str) -> Optional[str]:
+    t = _clean_arabic_string_cached(text)
     for mtype, compiled_pats in _MILK_SPECIAL_COMPILED:
         for pat in compiled_pats:
             if pat.search(t):
                 return mtype
     return None
 
+
+def extract_milk_type(text: Any) -> Optional[str]:
+    if not text:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_milk_type_cached(text)
+
+
+extract_milk_type.cache_clear = _extract_milk_type_cached.cache_clear
+extract_milk_type.cache_info = _extract_milk_type_cached.cache_info
+
 @functools.lru_cache(maxsize=32768)
-def extract_milk_stage(text: str) -> Optional[str]:
-    t = clean_arabic_string(text)
+def _extract_milk_stage_cached(text: str) -> Optional[str]:
+    t = _clean_arabic_string_cached(text)
     m_stage = _RE_MILK_STAGE_EXPLICIT.search(t)
     if m_stage:
         return m_stage.group(1)
@@ -245,20 +295,56 @@ def extract_milk_stage(text: str) -> Optional[str]:
     m = _RE_MILK_STAGE_NUM.search(t_clean)
     return m.group(1) if m else None
 
-@functools.lru_cache(maxsize=32768)
-def _is_milk_item(text: str) -> bool:
-    t = clean_arabic_string(text)
-    return any(k in t for k in _MILK_KEYWORDS) or (extract_form_category(text) == 'INFANT_MILK')
+
+def extract_milk_stage(text: Any) -> Optional[str]:
+    if not text:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_milk_stage_cached(text)
+
+
+extract_milk_stage.cache_clear = _extract_milk_stage_cached.cache_clear
+extract_milk_stage.cache_info = _extract_milk_stage_cached.cache_info
 
 @functools.lru_cache(maxsize=32768)
-def _extract_combo_ratios(text: str) -> frozenset:
-    if '/' not in str(text):
+def _is_milk_item_cached(text: str) -> bool:
+    t = _clean_arabic_string_cached(text)
+    return any(k in t for k in _MILK_KEYWORDS) or (_extract_form_category_cached(text) == 'INFANT_MILK')
+
+
+def _is_milk_item(text: Any) -> bool:
+    if not text:
+        return False
+    if not isinstance(text, str):
+        text = str(text)
+    return _is_milk_item_cached(text)
+
+
+_is_milk_item.cache_clear = _is_milk_item_cached.cache_clear
+_is_milk_item.cache_info = _is_milk_item_cached.cache_info
+
+@functools.lru_cache(maxsize=32768)
+def _extract_combo_ratios_cached(text: str) -> frozenset:
+    if '/' not in text:
         return frozenset()
-    norm = unicodedata.normalize('NFKD', str(text)).translate(DIGITS_MAP).replace(' ', '')
+    norm = unicodedata.normalize('NFKD', text).translate(DIGITS_MAP).replace(' ', '')
     combos = _RE_COMBO_RATIO.findall(norm)
     if not combos:
         return frozenset()
     return frozenset(tuple(sorted(float(x) for x in _RE_FLOAT_NUM.findall(c))) for c in combos)
+
+
+def _extract_combo_ratios(text: Any) -> frozenset:
+    if not text:
+        return frozenset()
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_combo_ratios_cached(text)
+
+
+_extract_combo_ratios.cache_clear = _extract_combo_ratios_cached.cache_clear
+_extract_combo_ratios.cache_info = _extract_combo_ratios_cached.cache_info
 
 def check_infant_milk_compatibility(req_text: str, cand_text: str) -> bool:
     """Guarantees zero dangerous substitutions between infant milk types (LF, HA, AR, Comfort, Premature) and stages."""
@@ -303,9 +389,9 @@ from .normalizer import (
 )
 
 @functools.lru_cache(maxsize=16384)
-def extract_core_brand_root(text: str) -> str:
-    """Strips all dosage forms, strengths, packaging, and branch tags to leave the pure brand root."""
-    t = clean_arabic_string(text)
+def _extract_core_brand_root_cached(text: str) -> str:
+    """Cached string-only implementation of extract_core_brand_root."""
+    t = _clean_arabic_string_cached(text)
     
     # Replace slashes with space so both sides are preserved (e.g. اقراص/فاركو ديجستين -> اقراص فاركو ديجستين)
     t = t.replace('/', ' ')
@@ -334,6 +420,19 @@ def extract_core_brand_root(text: str) -> str:
     t = re.sub(r'[^\w\s]', ' ', t)
     t = re.sub(r'\s+', ' ', t).strip()
     return t
+
+
+def extract_core_brand_root(text: Any) -> str:
+    """Strips all dosage forms, strengths, packaging, and branch tags to leave the pure brand root."""
+    if not text:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_core_brand_root_cached(text)
+
+
+extract_core_brand_root.cache_clear = _extract_core_brand_root_cached.cache_clear
+extract_core_brand_root.cache_info = _extract_core_brand_root_cached.cache_info
 
 def _extract_item_text(item: Any) -> str:
     if isinstance(item, dict):
@@ -558,11 +657,11 @@ MODIFIERS = {
 }
 
 @functools.lru_cache(maxsize=32768)
-def _extract_modifiers_cached(text: str) -> frozenset:
-    t = clean_arabic_string(text)
+def _extract_modifiers_str_cached(text: str) -> frozenset:
+    t = _clean_arabic_string_cached(text)
     words = set(t.split())
     if is_arabic_text_reversed(text):
-        t_unrev = clean_arabic_string(unreverse_arabic_text(text))
+        t_unrev = _clean_arabic_string_cached(unreverse_arabic_text(text))
         words |= set(t_unrev.split())
         t = f"{t} {t_unrev}"
 
@@ -574,6 +673,18 @@ def _extract_modifiers_cached(text: str) -> frozenset:
                 found.add(mod_name)
                 break
     return frozenset(found)
+
+
+def _extract_modifiers_cached(text: Any) -> frozenset:
+    if not text:
+        return frozenset()
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_modifiers_str_cached(text)
+
+
+_extract_modifiers_cached.cache_clear = _extract_modifiers_str_cached.cache_clear
+_extract_modifiers_cached.cache_info = _extract_modifiers_str_cached.cache_info
 
 def extract_modifiers(text: str) -> set:
     return set(_extract_modifiers_cached(text))

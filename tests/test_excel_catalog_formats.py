@@ -322,3 +322,20 @@ def test_discount_of_one_depends_on_the_column_format(tmp_path, discounts, expec
     _write_xlsx_rows(path, [["الصنف", "السعر", "الخصم"], ["بانادول اقراص", 50, discounts[0]], ["لانتوس اقلام", 1244, discounts[1]]])
     rates = inspect_catalog(path).dataframe["discount_rate"].tolist()
     assert [None if pd.isna(r) else r for r in rates] == expected
+
+
+def test_high_prices_load_up_to_the_approved_limit(tmp_path):
+    from src.pipeline import _build_consolidated_inventory, excel_catalog_problem
+    path = str(tmp_path / "list.xlsx")
+    _write_xlsx_rows(path, [
+        HEADER,
+        ["Mounjaro 5mg Vial", 12250, 15],
+        ["مونجارو 5 مجم فيال", "١٢٬٢٥٠", 15],
+        ["Mounjaro 10mg Vial", 150000, 15],
+    ])
+    df = parse_excel_catalog(path, warehouse_name="w")
+    assert df["base_price"].tolist() == [12250.0, 12250.0, 150000.0]
+    assert excel_catalog_problem(df) == (None, None)
+    assert excel_catalog_problem(df.iloc[:2]) == (None, None)
+    assert excel_catalog_problem(df.iloc[2:]) == (EXCEL_CATALOG_NO_PRICES, None)
+    assert _build_consolidated_inventory([df])["base_price"].tolist() == [12250.0, 12250.0]

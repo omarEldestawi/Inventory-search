@@ -260,7 +260,7 @@ def explain_rejection_reason(reason: str) -> str:
     if "numeric_mutation" in r_low:
         return "تغيرت الأرقام أو التركيز أثناء معالجة النص؛ تم إيقاف الصف لحماية التركيز والعبوة. / Numeric values or strength changed during normalization; held to protect dosage/pack size."
     if "invalid_price" in r_low or "missing_price" in r_low:
-        return "سعر الصنف مفقود أو خارج النطاق المسموح (0 - 10000 ج.م). / Item price is missing or outside valid range (0 - 10,000 EGP)."
+        return "سعر الصنف مفقود أو خارج النطاق المسموح (0 - 10000 ج.م)؛ الأسعار الأعلى حتى 100000 ج.م تحتاج لتأكيدك. / Item price is missing or outside valid range (0 - 10,000 EGP); higher prices up to 100,000 EGP need your confirmation."
     if "invalid_discount" in r_low:
         return "نسبة الخصم غير صالحة أو تتجاوز الحد الأقصى المسموح (85%). / Discount percentage is invalid or exceeds maximum allowed (85%)."
     if "image_only_page" in r_low:

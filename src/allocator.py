@@ -89,7 +89,7 @@ NOISE_TOKENS = {
 }
 
 @functools.lru_cache(maxsize=32768)
-def _extract_clean_brand_tokens_cached(text: str) -> frozenset:
+def _extract_clean_brand_tokens_str_cached(text: str) -> frozenset:
     """Extracts distinctive brand tokens (length >= 3) excluding common dosage, unit, and commercial noise."""
     if not text:
         return frozenset()
@@ -108,6 +108,19 @@ def _extract_clean_brand_tokens_cached(text: str) -> frozenset:
                 if w.startswith('ال') and len(w) > 4:
                     toks.add(w[2:])
     return frozenset(toks)
+
+
+def _extract_clean_brand_tokens_cached(text: Any) -> frozenset:
+    """Type-safe wrapper around string-only LRU cache for distinctive brand token extraction."""
+    if not text:
+        return frozenset()
+    if not isinstance(text, str):
+        text = str(text)
+    return _extract_clean_brand_tokens_str_cached(text)
+
+
+_extract_clean_brand_tokens_cached.cache_clear = _extract_clean_brand_tokens_str_cached.cache_clear
+_extract_clean_brand_tokens_cached.cache_info = _extract_clean_brand_tokens_str_cached.cache_info
 
 
 def _extract_clean_brand_tokens(text: str) -> Set[str]:
@@ -176,7 +189,7 @@ class MedicineAllocator:
             self._inv_names = self.valid_inv['item_name'].tolist()
             self._inv_warehouses = self.valid_inv['warehouse_name'].tolist()
             self._inv_discounts = [
-                np.float64(x) if (x is not None and not pd.isna(x)) else np.float64(0.0)
+                np.float64(x) if (x is not None and not pd.isna(x)) else np.float64(np.nan)
                 for x in self.valid_inv['discount_rate'].tolist()
             ]
             self._inv_base_prices = [
@@ -443,9 +456,25 @@ class MedicineAllocator:
                 unmatched_items.append((req_item, qty_int, dosage_form))
                 continue
 
+            verifiable_idxs = [i for i in cand_idxs if not np.isnan(inv_disc[i])]
+            if not verifiable_idxs:
+                unmatched_items.append((req_item, qty_int, dosage_form))
+                continue
+
+            w_best_idx: Dict[str, int] = {}
+            for i in cand_idxs:
+                w = inv_wh[i]
+                prev_i = w_best_idx.get(w)
+                if (
+                    prev_i is None
+                    or (np.isnan(inv_disc[prev_i]) and not np.isnan(inv_disc[i]))
+                    or (not np.isnan(inv_disc[i]) and inv_disc[i] > inv_disc[prev_i])
+                ):
+                    w_best_idx[w] = i
+
             deterministic_matches += 1
-            max_disc = max(inv_disc[i] for i in cand_idxs)
-            best_idxs = [i for i in cand_idxs if inv_disc[i] == max_disc]
+            max_disc = max(inv_disc[i] for i in verifiable_idxs)
+            best_idxs = [i for i in verifiable_idxs if inv_disc[i] == max_disc]
 
             # Tie-breaking by supplier batch consolidation (stable order matching pandas sort_values)
             if len(best_idxs) > 1:
@@ -471,13 +500,6 @@ class MedicineAllocator:
             else:
                 ref_disc_val = '-'
                 diff_disc_val = '-'
-
-            w_best_idx: Dict[str, int] = {}
-            for i in cand_idxs:
-                w = inv_wh[i]
-                prev_i = w_best_idx.get(w)
-                if prev_i is None or inv_disc[i] > inv_disc[prev_i]:
-                    w_best_idx[w] = i
 
             remarks = 'أعلى نسبة خصم متاحة' if len(w_best_idx) > 1 else 'المورد الوحيد المتاح'
 
@@ -509,6 +531,8 @@ class MedicineAllocator:
             # Record per-warehouse available item with competitive status
             for w, bi in w_best_idx.items():
                 w_disc = inv_disc[bi]
+                if np.isnan(w_disc):
+                    continue
                 w_cat_name = str(inv_nm[bi])
                 w_bp = inv_bp[bi] or base_price
                 is_win = (w == winning_warehouse) or (abs(w_disc - max_disc) < 1e-6)
@@ -547,10 +571,11 @@ class MedicineAllocator:
                     
                     # Look up candidate across all warehouses
                     cand_rows = self.valid_inv[self.valid_inv['item_name'] == cand_name]
-                    if not cand_rows.empty:
+                    valid_cand_rows = cand_rows[cand_rows['discount_rate'].notna()]
+                    if not valid_cand_rows.empty:
                         ai_matches += 1
-                        max_disc = cand_rows['discount_rate'].max()
-                        best_candidates = cand_rows[cand_rows['discount_rate'] == max_disc]
+                        max_disc = valid_cand_rows['discount_rate'].max()
+                        best_candidates = valid_cand_rows[valid_cand_rows['discount_rate'] == max_disc]
                         
                         if len(best_candidates) > 1:
                             best_candidates = best_candidates.copy()
@@ -611,8 +636,8 @@ class MedicineAllocator:
                                 
                         matched_records.append(master_row)
 
-                        for w in cand_rows['warehouse_name'].unique():
-                            w_match = cand_rows[cand_rows['warehouse_name'] == w]
+                        for w in valid_cand_rows['warehouse_name'].unique():
+                            w_match = valid_cand_rows[valid_cand_rows['warehouse_name'] == w]
                             w_best = w_match.sort_values(by='discount_rate', ascending=False).iloc[0]
                             w_disc = float(w_best['discount_rate'])
                             w_cat_name = str(w_best['item_name'])
@@ -705,9 +730,16 @@ class MedicineAllocator:
                     if cand_name in seen_recs:
                         continue
                     seen_recs.add(cand_name)
-                    base_p = float(r_row.get('base_price', 0.0))
-                    disc_r = float(r_row.get('discount_rate', 0.0))
-                    net_p = round(base_p * (1.0 - disc_r), 2)
+                    raw_bp = r_row.get('base_price', 0.0)
+                    base_p = 0.0 if (raw_bp is None or pd.isna(raw_bp)) else float(raw_bp)
+                    raw_dr = r_row.get('discount_rate')
+                    if raw_dr is None or pd.isna(raw_dr):
+                        disc_pct_val = '-'
+                        net_p = '-'
+                    else:
+                        disc_r = float(raw_dr)
+                        disc_pct_val = round(disc_r * 100, 1)
+                        net_p = round(base_p * (1.0 - disc_r), 2)
                     recommendations_records.append({
                         'م': len(recommendations_records) + 1,
                         'الصنف الأصلي المطلوب (الناقص)': req_item,
@@ -715,7 +747,7 @@ class MedicineAllocator:
                         'البديل التجاري المقترح': cand_name,
                         'المخزن المتاح لديه': r_row.get('warehouse_name', '-'),
                         'سعر الجمهور': base_p,
-                        'نسبة الخصم %': round(disc_r * 100, 1),
+                        'نسبة الخصم %': disc_pct_val,
                         'السعر بعد الخصم': net_p,
                         'ملاحظات الصيدلي والتوصيات': 'بديل تجاري معتمد مقترح للمراجعة المهنية'
                     })
@@ -847,8 +879,10 @@ class MedicineAllocator:
                     s_id = req_std["id"]
                     if s_id in self.standard_id_index:
                         for idx in self.standard_id_index[s_id]:
-                            if min_discount is not None and self.valid_inv_discounts.get(idx, 0.0) <= min_discount:
-                                continue
+                            if min_discount is not None:
+                                d_val = self.valid_inv_discounts.get(idx, np.nan)
+                                if np.isnan(d_val) or d_val <= min_discount:
+                                    continue
                             cand_name = self.valid_inv_names.get(idx)
                             if cand_name:
                                 if is_safe_pharmaceutical_match(req_item, cand_name):
@@ -954,8 +988,10 @@ class MedicineAllocator:
                     len_req = len(b_root_no_al)
                     # Evaluate candidates in small pre-filtered pool
                     for idx in pool:
-                        if min_discount is not None and self.valid_inv_discounts.get(idx, 0.0) <= min_discount:
-                            continue
+                        if min_discount is not None:
+                            d_val = self.valid_inv_discounts.get(idx, np.nan)
+                            if np.isnan(d_val) or d_val <= min_discount:
+                                continue
                         cand_br_no_al = self.valid_inv_brand_roots_no_al.get(idx)
                         if not cand_br_no_al:
                             continue
@@ -1052,7 +1088,18 @@ def evaluate_above_average_discounts(
 
     names = df[name_col].tolist()
     discs = df[disc_col].tolist()
-    max_catalog_disc = float(allocator.valid_inv['discount_rate'].max()) if not allocator.valid_inv.empty else 0.0
+    raw_max_catalog_disc = allocator.valid_inv['discount_rate'].max() if not allocator.valid_inv.empty else 0.0
+    if pd.isna(raw_max_catalog_disc):
+        empty_df = pd.DataFrame(columns=all_cols)
+        empty_df.attrs['per_warehouse'] = {
+            w: pd.DataFrame(columns=[
+                'م', 'اسم الصنف في أرصدة المخازن', 'اسم الصنف في الكتالوج',
+                'سعر الجمهور للوحدة', 'الخصم المرجح %', 'خصم هذا المخزن %',
+                'أعلى خصم متاح %', 'المخزن صاحب أعلى خصم', 'فرق السعر (الوفر بالجنيه)'
+            ]) for w in warehouses
+        }
+        return empty_df
+    max_catalog_disc = float(raw_max_catalog_disc)
 
     for idx, (raw_item, raw_disc) in enumerate(zip(names, discs)):
         if progress_callback and (idx % report_interval == 0 or idx == total_items - 1):
@@ -1087,12 +1134,16 @@ def evaluate_above_average_discounts(
         inv_bp = allocator._inv_base_prices
         inv_disc = allocator._inv_discounts
 
-        max_disc = max(inv_disc[i] for i in cand_idxs)
-        # Strict inequality check: max_disc must be STRICTLY greater than ref_disc
-        if max_disc <= norm_disc:
+        verifiable_cand_idxs = [i for i in cand_idxs if not np.isnan(inv_disc[i])]
+        if not verifiable_cand_idxs:
             continue
 
-        best_idxs = [i for i in cand_idxs if inv_disc[i] == max_disc]
+        max_disc = max(inv_disc[i] for i in verifiable_cand_idxs)
+        # Strict inequality check: max_disc must be STRICTLY greater than ref_disc
+        if np.isnan(max_disc) or max_disc <= norm_disc:
+            continue
+
+        best_idxs = [i for i in verifiable_cand_idxs if inv_disc[i] == max_disc]
         if len(best_idxs) > 1:
             win_idx = max(best_idxs, key=lambda i: inv_bp[i])
         else:
@@ -1111,7 +1162,7 @@ def evaluate_above_average_discounts(
 
         w_disc_dict: Dict[str, float] = {}
         w_to_idxs: Dict[str, List[int]] = {}
-        for i in cand_idxs:
+        for i in verifiable_cand_idxs:
             w = inv_wh[i]
             d = inv_disc[i]
             if w not in w_disc_dict or d > w_disc_dict[w]:

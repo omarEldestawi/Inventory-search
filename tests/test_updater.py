@@ -3,16 +3,23 @@ import hashlib
 import io
 import json
 import os
+import sys
+import types
 import pytest
 from unittest.mock import patch, MagicMock
 
+import src.updater as updater_mod
 from src.updater import (
     API_URL,
+    APP_MUTEX_NAME,
     parse_version,
     is_newer_version,
     check_for_updates,
     download_installer,
     apply_update_and_restart,
+    acquire_app_mutex,
+    release_app_mutex,
+    _shutdown_child_workers,
     UpdateCheckResult,
     AutoUpdateManager,
     _sanitize_version,
@@ -239,3 +246,96 @@ def test_apply_update_launches_directly_without_batch_or_shell(tmp_path):
         assert kwargs.get("shell") is False
         assert "cmd.exe" not in str(cmd[0]).lower()
         mock_exit.assert_called_once_with(0)
+
+
+def test_apply_update_shuts_down_workers_before_launch_and_exit(tmp_path):
+    installer = tmp_path / "EgyptianPharmaOptimizer_Setup_v2.1.exe"
+    installer.write_bytes(b"verified-installer-payload")
+    expected = hashlib.sha256(b"verified-installer-payload").hexdigest()
+
+    call_order = []
+
+    def _record_shutdown():
+        call_order.append("shutdown")
+
+    def _record_popen(*args, **kwargs):
+        call_order.append("popen")
+        return MagicMock()
+
+    def _record_exit(code):
+        call_order.append(("exit", code))
+
+    with (
+        patch("src.updater._shutdown_child_workers", side_effect=_record_shutdown) as mock_shutdown,
+        patch("src.updater.subprocess.Popen", side_effect=_record_popen) as mock_popen,
+        patch("src.updater.os._exit", side_effect=_record_exit) as mock_exit,
+    ):
+        apply_update_and_restart(str(installer), expected_sha256=expected)
+        mock_shutdown.assert_called_once()
+        mock_popen.assert_called_once()
+        mock_exit.assert_called_once_with(0)
+        assert call_order == ["shutdown", "popen", ("exit", 0)]
+
+
+def test_apply_update_does_not_shutdown_workers_on_sha256_failure(tmp_path):
+    installer = tmp_path / "EgyptianPharmaOptimizer_Setup_v2.1.exe"
+    installer.write_bytes(b"tampered-payload")
+    expected = hashlib.sha256(b"clean-payload").hexdigest()
+
+    with (
+        patch("src.updater._shutdown_child_workers") as mock_shutdown,
+        patch("src.updater.subprocess.Popen") as mock_popen,
+        patch("src.updater.os._exit") as mock_exit,
+    ):
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch at launch time"):
+            apply_update_and_restart(str(installer), expected_sha256=expected)
+        mock_shutdown.assert_not_called()
+        mock_popen.assert_not_called()
+        mock_exit.assert_not_called()
+
+
+def test_shutdown_child_workers_invokes_loaded_modules_and_swallows_exceptions():
+    fake_box = types.ModuleType("src.box_ocr_service")
+    fake_box.shutdown_review_workers = MagicMock(side_effect=RuntimeError("review boom"))
+
+    fake_native = types.ModuleType("src.native_ocr.win_context_ocr")
+    fake_native._shutdown_native_worker = MagicMock(side_effect=OSError("native boom"))
+
+    fake_ocr = types.ModuleType("src.ocr_engine")
+    fake_ocr._shutdown_windows_worker = MagicMock()
+
+    with (
+        patch.dict(
+            sys.modules,
+            {
+                "src.box_ocr_service": fake_box,
+                "src.native_ocr.win_context_ocr": fake_native,
+                "src.ocr_engine": fake_ocr,
+            },
+        ),
+        patch("src.updater.release_app_mutex") as mock_release,
+    ):
+        _shutdown_child_workers()
+        fake_box.shutdown_review_workers.assert_called_once()
+        fake_native._shutdown_native_worker.assert_called_once()
+        fake_ocr._shutdown_windows_worker.assert_called_once()
+        mock_release.assert_called_once()
+
+
+def test_acquire_and_release_app_mutex():
+    assert APP_MUTEX_NAME == "EgyptianPharmaOptimizer_AppMutex"
+    release_app_mutex()
+    try:
+        acquired = acquire_app_mutex()
+        if sys.platform == "win32":
+            assert acquired is True
+            assert updater_mod._APP_MUTEX_HANDLE is not None
+            # Second acquire while held is idempotent
+            assert acquire_app_mutex() is True
+        else:
+            assert acquired is False
+    finally:
+        release_app_mutex()
+        assert updater_mod._APP_MUTEX_HANDLE is None
+        # Releasing when not held is a safe no-op
+        release_app_mutex()

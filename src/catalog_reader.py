@@ -53,6 +53,12 @@ logger = logging.getLogger("CatalogReader")
 
 ALL_EASTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٪", "01234567890123456789%")
 
+# Prices read automatically from a PDF must stay below this: a dosage glued to a price (30265) looks
+# the same as a genuine high price, so anything from here up goes to Review & Fix.
+MAX_AUTO_PDF_PRICE = 10000.0
+# Highest price accepted once a pharmacist confirms it, or from a structured Excel/CSV list.
+MAX_APPROVED_CATALOG_PRICE = 100000.0
+
 
 def is_genuine_header_cell(val: Any) -> bool:
     """
@@ -1479,14 +1485,15 @@ def parse_structural_table(
     return page_items, geometry, groups, page_diag
 
 
-def validate_catalog_item(item_data: dict[str, Any]) -> tuple[bool, Optional[str]]:
+def validate_catalog_item(item_data: dict[str, Any], *, allow_high_price: bool = False) -> tuple[bool, Optional[str]]:
     """
     Canonical pharmaceutical and numeric validation pipeline shared across initial extraction,
     deterministic automatic recovery, and manual user correction.
 
     Enforces:
     - Medication name: non-empty, stripped, no header tokens, not catalog noise, len >= 2.
-    - Price: float, 0.0 < price < 10000.0.
+    - Price: float, 0.0 < price < MAX_AUTO_PDF_PRICE. With allow_high_price, or when the item carries
+      "_high_price_confirmed", 0.0 < price <= MAX_APPROVED_CATALOG_PRICE.
     - Discount: Optional[float], 0.0 <= discount <= 0.85 (blank discount as None, distinct from 0.0).
     - Stock: valid boolean, integer, or recognized status string.
 
@@ -1586,7 +1593,7 @@ def validate_catalog_item(item_data: dict[str, Any]) -> tuple[bool, Optional[str
 
     try:
         if isinstance(raw_price, str):
-            clean_p = raw_price.translate(ALL_EASTERN_DIGITS).replace(",", ".").strip()
+            clean_p = normalize_number_marks(raw_price.strip()).translate(ALL_EASTERN_DIGITS).strip()
             price_val = float(clean_p)
         else:
             price_val = float(raw_price)
@@ -1598,7 +1605,9 @@ def validate_catalog_item(item_data: dict[str, Any]) -> tuple[bool, Optional[str
 
     if price_val <= 0.0:
         return False, f"invalid_price_zero_or_negative: {price_val}"
-    if price_val >= 10000.0:
+    confirmed_high = allow_high_price or bool(item_data.get("_high_price_confirmed"))
+    over_limit = price_val > MAX_APPROVED_CATALOG_PRICE if confirmed_high else price_val >= MAX_AUTO_PDF_PRICE
+    if over_limit:
         return False, f"invalid_price_out_of_bounds: {price_val}"
 
     # 3. Discount Validation

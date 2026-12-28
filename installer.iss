@@ -29,6 +29,7 @@ WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+AppMutex=EgyptianPharmaOptimizer_AppMutex
 CloseApplications=yes
 RestartApplications=yes
 DisableProgramGroupPage=yes

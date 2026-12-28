@@ -6,6 +6,7 @@ and safe in-place installation using Inno Setup switches.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import json
@@ -39,6 +40,80 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
 ALLOWED_HTML_HOSTS = frozenset({"github.com"})
 MAX_INSTALLER_BYTES = 200 * 1024 * 1024  # 200 MiB safety cap
 MAX_CHECKSUM_BYTES = 64 * 1024           # 64 KiB cap for checksum text assets
+
+APP_MUTEX_NAME = "EgyptianPharmaOptimizer_AppMutex"
+_APP_MUTEX_HANDLE = None
+
+
+def acquire_app_mutex() -> bool:
+    """Acquires the Windows named mutex used by Inno Setup AppMutex to detect running instances."""
+    global _APP_MUTEX_HANDLE
+    if sys.platform != "win32":
+        return False
+    if _APP_MUTEX_HANDLE is not None:
+        return True
+    try:
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, APP_MUTEX_NAME)
+        if handle:
+            _APP_MUTEX_HANDLE = handle
+            return True
+        return False
+    except Exception as exc:
+        logger.warning(f"Failed to acquire application mutex: {exc}")
+        return False
+
+
+def release_app_mutex() -> None:
+    """Releases the Windows named application mutex if currently held."""
+    global _APP_MUTEX_HANDLE
+    handle = _APP_MUTEX_HANDLE
+    if handle is None:
+        return
+    try:
+        if sys.platform == "win32":
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception as exc:
+        logger.warning(f"Failed to release application mutex: {exc}")
+    finally:
+        _APP_MUTEX_HANDLE = None
+
+
+def _shutdown_child_workers() -> None:
+    """
+    Safely tears down persistent OCR and review child processes and releases the app mutex
+    before os._exit(0) (which bypasses atexit handlers).
+    """
+    box_mod = sys.modules.get("src.box_ocr_service") or sys.modules.get("box_ocr_service")
+    if box_mod is not None:
+        fn = getattr(box_mod, "shutdown_review_workers", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning(f"Error shutting down review workers: {exc}")
+
+    native_mod = sys.modules.get("src.native_ocr.win_context_ocr") or sys.modules.get("native_ocr.win_context_ocr")
+    if native_mod is not None:
+        fn = getattr(native_mod, "_shutdown_native_worker", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning(f"Error shutting down native OCR worker: {exc}")
+
+    ocr_mod = sys.modules.get("src.ocr_engine") or sys.modules.get("ocr_engine")
+    if ocr_mod is not None:
+        fn = getattr(ocr_mod, "_shutdown_windows_worker", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning(f"Error shutting down Windows OCR worker: {exc}")
+
+    try:
+        release_app_mutex()
+    except Exception as exc:
+        logger.warning(f"Error releasing app mutex during shutdown: {exc}")
 
 
 def _validate_https_url(url: str, allowed_hosts: frozenset[str], path_prefix: Optional[str] = None) -> str:
@@ -383,6 +458,7 @@ def apply_update_and_restart(installer_path: str, expected_sha256: str):
         "/FORCECLOSEAPPLICATIONS",
     ]
     logger.info(f"Launching verified installer directly: {os.path.basename(resolved_path)}")
+    _shutdown_child_workers()
     DETACHED_PROCESS = 0x00000008
     flags = DETACHED_PROCESS if sys.platform == "win32" else 0
     subprocess.Popen(cmd, shell=False, creationflags=flags, close_fds=True)
