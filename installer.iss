@@ -1,5 +1,5 @@
 ; Inno Setup 6 Script for Egyptian Pharma Procurement Optimizer
-; /DModernTest builds the modern window as a separate app that installs next to the released one
+; /DModernTest builds a separate test app that installs next to the released one
 #ifdef ModernTest
   #define MyAppName "Egyptian Pharma Optimizer (Modern Test)"
   #define MyAppExeName "EgyptianPharmaOptimizerModernTest.exe"

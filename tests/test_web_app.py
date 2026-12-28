@@ -224,3 +224,15 @@ def test_closing_ends_the_process_at_once(tmp_path):
     )
     done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0 and "slow unloading" not in done.stdout
+
+
+@pytest.mark.parametrize("argv, webview2", [(["app"], False), (["app", "--classic"], True)])
+def test_classic_window_opens_where_the_modern_one_cannot(monkeypatch, argv, webview2):
+    import types
+
+    opened = []
+    monkeypatch.setitem(web_app.sys.modules, "app_gui", types.SimpleNamespace(main=lambda: opened.append(True)))
+    monkeypatch.setattr(web_app, "_can_show_page", lambda: webview2)
+    monkeypatch.setattr(web_app.sys, "argv", argv)
+    web_app.main()
+    assert opened == [True]

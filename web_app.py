@@ -1032,7 +1032,21 @@ def run_self_test() -> int:
     return outcome["code"]
 
 
+def _can_show_page() -> bool:
+    """False where WebView2 or .NET is missing; pywebview would then use Internet Explorer, which cannot show the page."""
+    try:
+        from webview.platforms import winforms
+        return bool(winforms.is_chromium)
+    except Exception:
+        logger.exception("The modern window is not available")
+        return False
+
+
 def main() -> None:
+    if any(arg.startswith("--") for arg in sys.argv[1:]) or not _can_show_page():
+        import app_gui  # --classic, its command-line options, or a PC without WebView2
+        app_gui.main()
+        return
     import webview
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

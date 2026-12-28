@@ -5,10 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
-## [2.7.5] - 2026-12-27
+## [2.7.5] - 2026-12-28
 
 ### Added & Improved
 
+- New modern window with light and dark themes. It needs Microsoft WebView2, which Windows 11 includes; on a PC without it the classic window opens instead, as it does with `--classic`.
+- Review & Fix is part of the main window. Column mapping suggests the columns, fills only rows that still need review and never changes accepted items.
+- Choosing a damaged or unsupported file as the clearer copy keeps the current catalog.
 - Excel and CSV price lists load with title or blank rows above the headers, item code columns, stock quantity columns, any column order, several sheets, and Eastern Arabic digits.
 - Old-format `.xls` price lists load (adds the `xlrd` dependency).
 - A list with no header row, no valid prices, or that cannot be opened is reported as failed with a reason, instead of loading with prices of 0.

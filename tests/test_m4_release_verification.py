@@ -426,10 +426,10 @@ class TestMilestone4ReleaseVerification(unittest.TestCase):
 
         self.assertTrue(os.path.exists(EXE_PATH), f"Executable not found at {EXE_PATH}")
 
-        # 1. Direct --self-test on standalone binary (verifies GUI tree + real Hayah 571 extraction inside binary)
+        # 1. Direct --self-test on standalone binary (shows the page and the real Hayah 571 extraction inside binary)
         p_self = subprocess.run([EXE_PATH, "--self-test"], capture_output=True, text=True, timeout=90)
         self.assertEqual(p_self.returncode, 0, f"Standalone executable --self-test failed: {p_self.stderr}")
-        self.assertIn("Real PDF extraction verified: 571 items recovered", p_self.stdout)
+        self.assertIn("items=571 shown=True", p_self.stdout)
 
         # 2. Direct --test-catalog on Hayah fixture
         p_hayah = subprocess.run([EXE_PATH, "--test-catalog", HAYAH_FIXTURE_PATH], capture_output=True, text=True, timeout=90)

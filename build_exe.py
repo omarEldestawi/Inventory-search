@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 PyInstaller Bundler for Egyptian Pharma Procurement Optimizer (v2.7.5).
+Packages the modern window (web_app.py), which opens the classic one (app_gui.py) where WebView2 is missing.
 Bundles CustomTkinter, PyMuPDF, RapidFuzz, SQLite Medication DB, Arabic OCR ONNX models, and assets.
 """
 import argparse
@@ -15,7 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "EgyptianPharmaOptimizer"
-MODERN_APP_NAME = "EgyptianPharmaOptimizerModernTest"  # web_app.py; installs next to the released app
+TEST_APP_NAME = "EgyptianPharmaOptimizerModernTest"  # the same app, installed next to the released one
 MAX_BUNDLE_BYTES = 520 * 1024 * 1024
 MAX_INSTALLER_BYTES = 200 * 1024 * 1024
 WORKER = Path("src/native_ocr/PowerToysOcrWorker.exe")
@@ -119,7 +120,7 @@ def verify_bundle(bundle):
     return total
 
 
-def build(app_name=APP_NAME, script="app_gui.py", extra_args=()):
+def build(app_name=APP_NAME):
     ensure_native_ocr_worker()
     work = ROOT / "build" / f"v272-{time.time_ns()}"
     staged_dist = work / "dist"
@@ -149,6 +150,9 @@ def build(app_name=APP_NAME, script="app_gui.py", extra_args=()):
         "--collect-all", "numpy",
         "--collect-all", "PIL",
         "--collect-all", "rapidocr_onnxruntime",
+        "--add-data", f"web_ui{os.pathsep}web_ui",
+        "--hidden-import", "app_gui",
+        "--hidden-import", "webview.platforms.edgechromium",
         "--hidden-import", "customtkinter",
         "--hidden-import", "PIL._tkinter_finder",
         "--hidden-import", "openpyxl",
@@ -201,8 +205,7 @@ def build(app_name=APP_NAME, script="app_gui.py", extra_args=()):
     for b in binaries:
         cmd.extend(["--add-binary", b])
 
-    cmd.extend(extra_args)
-    cmd.append(script)
+    cmd.append("web_app.py")
 
     print("Running PyInstaller...")
     subprocess.run(cmd, cwd=ROOT, check=True, timeout=600)
@@ -233,16 +236,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iscc", type=Path, help="Compile and validate the installer after building")
     parser.add_argument("--modern-test", action="store_true",
-                        help="Build the modern window as a separate test app instead of the released app")
+                        help="Build a separate test app that installs next to the released app")
     args = parser.parse_args()
     if args.modern_test:
-        app_name, installer_name = MODERN_APP_NAME, f"{MODERN_APP_NAME}_Setup.exe"
-        defines = ["/DModernTest", "/DSetupCompression=lzma2/fast"]
-        build(app_name, "web_app.py", [
-            "--add-data", f"web_ui{os.pathsep}web_ui",
-            "--hidden-import", "app_gui",
-            "--hidden-import", "webview.platforms.edgechromium",
-        ])
+        installer_name, defines = f"{TEST_APP_NAME}_Setup.exe", ["/DModernTest", "/DSetupCompression=lzma2/fast"]
+        build(TEST_APP_NAME)
     else:
         installer_name, defines = f"{APP_NAME}_Setup_v2.7.5.exe", []
         build()
@@ -253,7 +251,7 @@ def main():
             raise ValueError("Installer exceeds 200 MiB")
         digest = _sha256(installer)
         checksum_file = installer.parent / f"{installer.name}.sha256"
-        checksum_file.write_text(f"{digest}  {installer.name}\n", encoding="utf-8")
+        checksum_file.write_text(f"{digest}  {installer.name}\n", encoding="utf-8", newline="\n")
         print(f"Installer SHA-256: {digest} (saved to {checksum_file.name})")
 
 
