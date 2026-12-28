@@ -370,6 +370,7 @@
       READY: `🎉 الإصدار ${u.latest} جاهز للتثبيت / Version ${u.latest} is ready to install`,
       DOWNLOADING: `⏳ جاري تحميل التحديث (${u.progress}%) / Downloading update`,
       CHECKING: "🔍 جاري البحث عن تحديثات / Checking for updates",
+      TEST_BUILD: "نسخة تجريبية: التحديث التلقائي متوقف / Test build: automatic updates are off",
       NO_UPDATE: "✓ لديك أحدث إصدار / You have the latest version",
       ERROR: `⚠️ تعذر التحديث التلقائي / Automatic update failed: ${u.error}`
     }[u.status] || "سيتم البحث عن تحديثات تلقائياً / Updates are checked automatically";

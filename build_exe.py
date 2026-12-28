@@ -15,6 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "EgyptianPharmaOptimizer"
+MODERN_APP_NAME = "EgyptianPharmaOptimizerModernTest"  # web_app.py; installs next to the released app
 MAX_BUNDLE_BYTES = 520 * 1024 * 1024
 MAX_INSTALLER_BYTES = 200 * 1024 * 1024
 WORKER = Path("src/native_ocr/PowerToysOcrWorker.exe")
@@ -118,7 +119,7 @@ def verify_bundle(bundle):
     return total
 
 
-def build():
+def build(app_name=APP_NAME, script="app_gui.py", extra_args=()):
     ensure_native_ocr_worker()
     work = ROOT / "build" / f"v272-{time.time_ns()}"
     staged_dist = work / "dist"
@@ -135,7 +136,7 @@ def build():
         "--noconfirm",
         "--onedir",
         "--windowed",
-        "--name", APP_NAME,
+        "--name", app_name,
         "--distpath", str(staged_dist),
         "--workpath", str(work / "work"),
         "--icon", "assets/app.ico" if os.path.exists("assets/app.ico") else "NONE",
@@ -200,19 +201,20 @@ def build():
     for b in binaries:
         cmd.extend(["--add-binary", b])
 
-    cmd.append("app_gui.py")
+    cmd.extend(extra_args)
+    cmd.append(script)
 
     print("Running PyInstaller...")
     subprocess.run(cmd, cwd=ROOT, check=True, timeout=600)
-    staged_bundle = staged_dist / APP_NAME
+    staged_bundle = staged_dist / app_name
     for tz_file in staged_bundle.rglob("*"):
         if tz_file.is_file() and tz_file.name.lower() == "israel" and "tzdata" in (p.lower() for p in tz_file.parts):
             tz_file.unlink()
     total = verify_bundle(staged_bundle)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    bundle = dist / APP_NAME
-    archive = dist / f"{APP_NAME}_old_{time.time_ns()}"
+    bundle = dist / app_name
+    archive = dist / f"{app_name}_old_{time.time_ns()}"
     if not all(path.resolve().is_relative_to(ROOT) for path in (dist, bundle, archive, staged_bundle)):
         raise ValueError("Distribution paths must remain inside the workspace")
     if bundle.exists():
@@ -230,11 +232,23 @@ def build():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iscc", type=Path, help="Compile and validate the installer after building")
+    parser.add_argument("--modern-test", action="store_true",
+                        help="Build the modern window as a separate test app instead of the released app")
     args = parser.parse_args()
-    build()
+    if args.modern_test:
+        app_name, installer_name = MODERN_APP_NAME, f"{MODERN_APP_NAME}_Setup.exe"
+        defines = ["/DModernTest", "/DSetupCompression=lzma2/fast"]
+        build(app_name, "web_app.py", [
+            "--add-data", f"web_ui{os.pathsep}web_ui",
+            "--hidden-import", "app_gui",
+            "--hidden-import", "webview.platforms.edgechromium",
+        ])
+    else:
+        installer_name, defines = f"{APP_NAME}_Setup_v2.7.5.exe", []
+        build()
     if args.iscc:
-        subprocess.run([str(args.iscc.resolve()), "installer.iss"], cwd=ROOT, check=True, timeout=600)
-        installer = ROOT / "dist_installer" / f"{APP_NAME}_Setup_v2.7.5.exe"
+        subprocess.run([str(args.iscc.resolve()), *defines, "installer.iss"], cwd=ROOT, check=True, timeout=600)
+        installer = ROOT / "dist_installer" / installer_name
         if installer.stat().st_size > MAX_INSTALLER_BYTES:
             raise ValueError("Installer exceeds 200 MiB")
         digest = _sha256(installer)

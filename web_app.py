@@ -35,12 +35,16 @@ from src.pipeline import (
     validate_cached_catalog,
     validate_directory_writable,
 )
+from src import updater as updater_module
 from src.updater import AutoUpdateManager, _shutdown_child_workers, acquire_app_mutex
 
 logger = logging.getLogger("WebApp")
 
 APP_VERSION = "2.7.5"
 RELEASES_URL = "https://github.com/omarEldestawi/Inventory-search/releases"
+# The separately installed test build must not update itself into the released classic app
+TEST_BUILD_NAME = "EgyptianPharmaOptimizerModernTest"
+IS_TEST_BUILD = os.path.splitext(os.path.basename(sys.executable))[0] == TEST_BUILD_NAME
 SUPPORTED_EXTENSIONS = {".pdf", ".xlsx", ".xls", ".csv"}
 TO_MODEL_CATEGORY = {"order": "Order", "catalog": "Catalog", "avg_discounts": "AvgDiscounts"}
 TO_UI_CATEGORY = {value: key for key, value in TO_MODEL_CATEGORY.items()}
@@ -171,7 +175,7 @@ class WebAppController:
     def _describe_update(self) -> dict:
         check = self.updater.check_result
         return {
-            "status": self.updater.status,
+            "status": "TEST_BUILD" if IS_TEST_BUILD else self.updater.status,
             "progress": round(_number(self.updater.download_progress) * 100),
             "latest": (check.latest_version or "") if check else "",
             "error": self.updater.error_message or "",
@@ -679,6 +683,9 @@ class WebAppController:
     # ---- Updates -------------------------------------------------------------------------------------
     def watch_updates(self) -> None:
         """Checks for a new version, and reports to the page while the updater's status changes."""
+        if IS_TEST_BUILD:
+            return
+
         def _watch():
             time.sleep(2)
             self.updater.start_background_check_and_download()
@@ -710,6 +717,7 @@ class Api:
     def __init__(self):
         self._window = None
         self._page_ready = False
+        self._dialog_open = threading.Lock()
         self._app = WebAppController(self._emit)
 
     def _emit(self, event: str, payload: Any) -> None:
@@ -723,16 +731,33 @@ class Api:
             logger.debug("Page update dropped: %s", exc)
 
     def _dialog(self, kind: str, multiple: bool = False) -> List[str]:
-        import webview
+        """Shows a file or folder dialog on the window's own thread.
 
-        if kind == "folder":
-            chosen = self._window.create_file_dialog(webview.FileDialog.FOLDER)
-        else:
-            chosen = self._window.create_file_dialog(
-                webview.FileDialog.OPEN, allow_multiple=multiple,
-                file_types=("Supported files (*.pdf;*.xlsx;*.xls;*.csv)", "All files (*.*)"),
-            )
-        return [str(path) for path in chosen or ()]
+        pywebview would show it on the calling thread, which ends right after. WinForms then crashes the
+        whole app a few seconds later (NullReferenceException) when dialogs are opened in quick succession.
+        """
+        import webview
+        from System import Action
+
+        if not self._dialog_open.acquire(blocking=False):
+            return []
+        chosen: List[str] = []
+
+        def show():
+            if kind == "folder":
+                result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+            else:
+                result = self._window.create_file_dialog(
+                    webview.FileDialog.OPEN, allow_multiple=multiple,
+                    file_types=("Supported files (*.pdf;*.xlsx;*.xls;*.csv)", "All files (*.*)"),
+                )
+            chosen.extend(str(path) for path in result or ())
+
+        try:
+            self._window.native.Invoke(Action(show))
+        finally:
+            self._dialog_open.release()
+        return chosen
 
     def _on_drop(self, event: dict) -> None:
         paths = [f.get("pywebviewFullPath") for f in event.get("dataTransfer", {}).get("files", [])]
@@ -846,15 +871,60 @@ def create_window(api: Api, **options):
         window.dom.document.events.drop += DOMEventHandler(api._on_drop, prevent_default=True)
 
     window.events.loaded += _accept_drops
-    if not fits_screen(1280, 820):
+    if not options.get("hidden") and not fits_screen(1280, 820):
         window.events.shown += lambda: window.maximize()  # maximized=True is ignored at creation
     return window
+
+
+def run_self_test() -> int:
+    """Loads the page in a hidden window and reads the bundled PDF through it. Returns an exit code."""
+    import tempfile
+
+    import webview
+
+    outcome = {"code": 1, "message": "The page did not load"}
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures", "hayah_shibin.pdf")
+    api = Api()
+    api._app.set_output_dir(tempfile.gettempdir())
+    window = create_window(api, hidden=True)
+
+    def _wait(condition, seconds):
+        deadline = time.time() + seconds
+        while not condition():
+            if time.time() > deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def _check():
+        try:
+            if not _wait(lambda: api._page_ready, 30):
+                return
+            api._app.add_paths([fixture])
+            _wait(lambda: not api._app._requests, 120)
+            item = api._app._find(_norm(fixture))
+            count = item.item_count if item else None
+            shown = _wait(lambda: str(count) in (window.evaluate_js(
+                "document.querySelector('.file-status') ? document.querySelector('.file-status').textContent : ''"
+            ) or ""), 10)
+            outcome.update(code=0 if count == 571 and shown else 1, message=f"items={count} shown={shown}")
+        except Exception as exc:
+            outcome["message"] = repr(exc)
+        finally:
+            window.destroy()
+
+    webview.start(_check, gui="edgechromium", private_mode=True)
+    _shutdown_child_workers()
+    print(f"[SELF-TEST] {outcome['message']}")
+    return outcome["code"]
 
 
 def main() -> None:
     import webview
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    if IS_TEST_BUILD:
+        updater_module.APP_MUTEX_NAME = f"{TEST_BUILD_NAME}_AppMutex"
     acquire_app_mutex()
     api = Api()
     create_window(api)
@@ -868,4 +938,10 @@ def main() -> None:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if "--review-worker" in sys.argv:  # started by src.box_ocr_service in the packaged app
+        from src.box_ocr_service import run_review_worker_stdio
+        run_review_worker_stdio()
+        sys.exit(0)
+    if "--self-test" in sys.argv:
+        sys.exit(run_self_test())
     main()
